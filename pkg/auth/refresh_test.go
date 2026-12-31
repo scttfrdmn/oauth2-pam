@@ -3,6 +3,7 @@ package auth
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -323,11 +324,121 @@ func TestRefreshDoesNotResurrectRevokedSession(t *testing.T) {
 			"this test cannot fail as written and must be fixed rather than trusted",
 			total, sawLiveRead, sawAlreadyGone)
 	}
+	// Hitting the window itself is up to the scheduler, and on some runners it
+	// never obliges: #148's macOS job ran all 2048 pairs without one deletion
+	// landing between the read and the write, and failed a PR that changed nothing
+	// here (#153). The window is proven deterministically by
+	// TestRefreshRefusesASessionDeletedInsideTheWindow below. This loop is the
+	// stress half: whatever the interleaving, nothing is left authorized once its
+	// token is destroyed. Missing the window is reported, not failed.
 	if sawDeletedUnderneath == 0 {
-		t.Errorf("not one of %d pairs had its session deleted between the read and the write; "+
-			"that window is the whole defect, so this run tested nothing and the loop must be "+
-			"made to race rather than trusted", total)
+		t.Logf("no pair had its session deleted between the read and the write this run; " +
+			"the window itself is covered by TestRefreshRefusesASessionDeletedInsideTheWindow")
 	}
+}
+
+// TestRefreshRefusesASessionDeletedInsideTheWindow is the deterministic proof of
+// the window TestRefreshDoesNotResurrectRevokedSession can only hope to hit
+// (#153). RefreshSession reads a snapshot of the session, vets it, and then writes
+// the extension back through a compare-and-set. Between the read and the write it
+// calls TokenManager.Has, which takes the token store's lock. A test that holds
+// that lock stops the refresh inside the window, with the snapshot already taken
+// and the write not yet attempted. The test then deletes the session, as a
+// revocation does, and lets the refresh go on. Without the compare-and-set, the
+// refresh writes its stale snapshot back and the revoked session is authorized
+// again with an extended expiry. With it, the refresh must find the session gone
+// and say so.
+//
+// The session is deleted with removeSession, not RevokeSession, because
+// RevokeSession also takes the token store's lock that this test holds. Removing
+// the session entry is the part of a revocation the compare-and-set exists to
+// notice. The token is destroyed afterwards, as RevokeSession would.
+func TestRefreshRefusesASessionDeletedInsideTheWindow(t *testing.T) {
+	b := startBroker(t, brokerConfig(t), newFakeProvider("acme"))
+
+	now := time.Now()
+	// Inside refresh_threshold, so the refresh goes on to the write rather than
+	// answering "still fresh" without attempting one.
+	s := authorizedSession(t, b, "window", now, now.Add(30*time.Second))
+
+	store := &b.tokenManager.tokenStore.mutex
+	store.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			store.Unlock()
+		}
+	})
+
+	reply := make(chan *AuthResponse, 1)
+	go func() {
+		resp, err := b.RefreshSession(s.ID)
+		if err != nil {
+			panic(fmt.Sprintf("RefreshSession: %v", err))
+		}
+		reply <- resp
+	}()
+
+	// Wait until the refresh is inside Has, called from RefreshSession. At that
+	// point it has taken its snapshot and cannot reach the write until the lock is
+	// released.
+	deadline := time.Now().Add(10 * time.Second)
+	for !goroutineIsIn("auth.(*TokenManager).Has", "auth.(*Broker).RefreshSession") {
+		if time.Now().After(deadline) {
+			t.Fatal("RefreshSession never reached TokenManager.Has; if the refresh no longer " +
+				"consults the token store between its read and its write, this test needs a new " +
+				"way into the window rather than a longer wait")
+		}
+		select {
+		case resp := <-reply:
+			t.Fatalf("RefreshSession returned without consulting the token store (status=%q, %s)",
+				resp.Status, resp.ErrorMessage)
+		default:
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	b.removeSession(s.ID)
+	store.Unlock()
+	locked = false
+	b.tokenManager.RevokeToken(s.TokenID)
+
+	var resp *AuthResponse
+	select {
+	case resp = <-reply:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RefreshSession did not return after the token store was released")
+	}
+
+	if live := b.getSession(s.ID); live != nil {
+		t.Fatalf("the session deleted mid-refresh is back (status=%q active=%v expires_at=%s); "+
+			"the refresh wrote its stale snapshot over the deletion",
+			live.Status, live.IsActive, live.ExpiresAt)
+	}
+	if resp.Success || resp.ErrorMessage != msgRevokedWhileRefreshing {
+		t.Errorf("reply: success=%v status=%q error_code=%q message=%q; want a refusal saying the "+
+			"session was revoked while it was being refreshed",
+			resp.Success, resp.Status, resp.ErrorCode, resp.ErrorMessage)
+	}
+	if check, err := b.CheckSession(s.ID); err != nil {
+		t.Fatalf("CheckSession: %v", err)
+	} else if check.Success {
+		t.Fatalf("check_session authorizes the session deleted mid-refresh (user_id=%q)", check.UserID)
+	}
+}
+
+// goroutineIsIn reports whether some goroutine's stack shows inner called from
+// outer. runtime.Stack includes inlined frames, so this holds even if the
+// compiler inlines inner.
+func goroutineIsIn(inner, outer string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if i := strings.Index(g, inner); i >= 0 && strings.Contains(g[i:], outer) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestMaxTokenAgeIsAnAbsoluteCeilingOnRefresh is #43: security.max_token_age was
