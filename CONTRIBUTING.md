@@ -126,6 +126,15 @@ If you touch the shape of a request or a reply:
    `test/cbridge/cbridge_test.c`, and add a mutation to
    `test/cbridge/mutations.sh` if the new behaviour is a *refusal* — a check that
    cannot fail is worse than no check, because it reads as protection.
+4. **A new `error_code` goes in the spec's registry, and in oidc-pam's copy of
+   it.** Here, `TestEveryErrorCodeOnTheWireIsRegistered` in
+   `internal/ipc/protocol_version_agreement_test.go` fails if the broker, the IPC
+   server or the C module uses a code the registry doesn't list. oidc-pam keeps a
+   copy of the registry (`registeredErrorCodes` in its `internal/ipc/protocol.go`,
+   added in oidc-pam#309) and runs the same check against it. A code registered
+   here also needs adding there, or oidc-pam's check silently falls behind the
+   spec. Say so on the issue that makes the change, and link or file the matching
+   oidc-pam issue.
 
 ## Two things that are easy to break
 
