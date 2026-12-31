@@ -302,8 +302,8 @@ func TestMappedUserMustMatchRequestedLogin(t *testing.T) {
 	if resp.UserID != "" {
 		t.Errorf("user_id = %q, want empty on denial", resp.UserID)
 	}
-	if resp.ErrorCode != "AUTHENTICATION_DENIED" {
-		t.Errorf("error_code = %q, want AUTHENTICATION_DENIED", resp.ErrorCode)
+	if resp.ErrorCode != auth.CodeIdentityMismatch {
+		t.Errorf("error_code = %q, want %s", resp.ErrorCode, auth.CodeIdentityMismatch)
 	}
 }
 
@@ -348,6 +348,9 @@ func TestUserDenialAtProviderIsDenied(t *testing.T) {
 	if resp.Status != auth.StatusDenied {
 		t.Errorf("status = %q, want %q", resp.Status, auth.StatusDenied)
 	}
+	if resp.ErrorCode != auth.CodeAccessDenied {
+		t.Errorf("error_code = %q, want %s", resp.ErrorCode, auth.CodeAccessDenied)
+	}
 }
 
 // TestExpiredDeviceCodeIsExpired distinguishes "expired" from "denied" so the
@@ -385,6 +388,12 @@ func TestIdentityOutsideRequiredOrgIsDenied(t *testing.T) {
 	if resp.Status != auth.StatusDenied {
 		t.Errorf("status = %q, want %q", resp.Status, auth.StatusDenied)
 	}
+	// An org requirement is a rule the operator configured, so the denial is
+	// POLICY_DENIED — the code the spec reserves for "the user did everything
+	// right and this host's configuration refused them" (#149).
+	if resp.ErrorCode != auth.CodePolicyDenied {
+		t.Errorf("error_code = %q, want %s", resp.ErrorCode, auth.CodePolicyDenied)
+	}
 }
 
 // TestNoMappingIsDenied covers an authenticated identity with no local account.
@@ -399,6 +408,9 @@ func TestNoMappingIsDenied(t *testing.T) {
 	resp := h.waitForTerminal(start.SessionID)
 	if resp.Status != auth.StatusDenied {
 		t.Errorf("status = %q, want %q (error=%q)", resp.Status, auth.StatusDenied, resp.ErrorMessage)
+	}
+	if resp.ErrorCode != auth.CodeMappingRefused {
+		t.Errorf("error_code = %q, want %s", resp.ErrorCode, auth.CodeMappingRefused)
 	}
 }
 

@@ -104,7 +104,30 @@ Every other paragraph here is in service of that sentence. In particular:
   is inside `sshd`'s `LoginGraceTime` and has no other timer for a blocked
   `recv()`. The broker's are `server.read_timeout` / `server.write_timeout`; the
   client's are per phase, because starting a device flow involves a provider
-  round trip and polling does not.
+  round trip and polling does not. `refresh_session` may involve one too, on a
+  broker that exchanges a refresh token (see that verb below), so a client that
+  sends it gives it the `authenticate` budget rather than the poll budget.
+- **A broker may refuse a peer before reading its request**, on its credentials —
+  a uid it does not serve, or peer credentials it could not obtain. It may answer
+  with one reply carrying `status: "error"` and `PEER_REFUSED`, stamped with
+  `protocol_version` like every other pre-dispatch error, or it may close the
+  connection without a reply. Both are conformant, and a client must treat both as
+  a failure, which it already does: a closed connection with no reply is a
+  failure, not an answer.
+
+  Neither form is more correct, because they serve different readers. A refusal on
+  uid can only ever reach something that is not a conforming module — the module
+  runs as root inside `sshd` — so the reply mainly informs a prober, and a bare
+  close tells it less. A failed peer-credential lookup can happen to the real
+  module, and there the reply is what lets it log why. This broker refuses no peer
+  on credentials: the socket's mode is its access control, and the peer's uid is
+  used only to key the rate limiter.
+
+  A reply written before the request is read can race the client's send: the
+  client may find its write refused because the broker has already closed, and
+  never read the reply. That is a failure either way, and a client must not let it
+  become a signal — this one sends with `MSG_NOSIGNAL`, so it gets `EPIPE` rather
+  than `SIGPIPE` inside `sshd`.
 
 The largest reply by a wide margin is the first one, and the reason is the QR
 code: ASCII art in multibyte block characters, whose size grows superlinearly in
@@ -258,10 +281,34 @@ Rule 2 is the one with teeth, and it is not hypothetical: `requires_device` was
 exactly such a field. Making the grant depend on it is what version 1 replaced
 with `status`.
 
+### Extension request types
+
+A broker may answer request types beyond the four below for its own tooling — an
+admin CLI listing sessions, say — on the same socket. That is dialect, not
+contract, and needs no version bump and no registration, under three conditions:
+
+1. **A PAM client never sends one, and nothing in the authorization path depends
+   on one.** They are between a broker and tooling shipped with it.
+2. **A broker that does not implement one refuses it with
+   `INVALID_REQUEST_TYPE`**, which is already the rule for any unknown type, so a
+   tool pointed at the wrong broker gets a refusal rather than a guess.
+3. **Access to them is never wider than access to the session verbs.** This one
+   is the reason the section exists. A verb that lists sessions hands out session
+   IDs, and a session ID is what `check_session` and `revoke_session` act on, so a
+   listing verb reachable by someone who cannot reach the session verbs is a
+   session-ID oracle for them. On a root-only socket that adds nothing. If an
+   implementation's tooling ever needs access from a non-root user, those verbs
+   move to a socket of their own rather than this one being widened for them.
+
+These names are **reserved** because `oidc-pam` serves them, and this repository
+will not allocate a contract verb that collides with them: `status`,
+`sessions_list`, `keys_list` ([#149](https://github.com/scttfrdmn/oauth2-pam/issues/149)).
+Errors they return are dialect too, until a second implementation reads one.
+
 | Field | Type | Notes |
 |---|---|---|
 | `protocol_version` | int | Optional. Absent means 1. |
-| `type` | string | `authenticate`, `check_session`, `refresh_session`, `revoke_session`. Anything else is refused. |
+| `type` | string | `authenticate`, `check_session`, `refresh_session`, `revoke_session`. Anything else is refused, except a broker's own extension types — see [Extension request types](#extension-request-types). |
 | `user_id` | string | The **local account being logged into** — the PAM username, not the provider's. Required and non-empty for `authenticate`. Max 256 bytes, no NUL. |
 | `session_id` | string | Required for the session verbs. Max 128 bytes, no NUL. |
 | `provider` | string | Optional. Names a configured provider; absent means the broker's default. A name that is not configured is refused rather than replaced by the default. Max 256 bytes, no NUL. |
@@ -358,11 +405,41 @@ share one budget. Returns the session's current status.
 
 ### `refresh_session`
 
-Extends the lifetime of an authorized session. **No provider round trip is
-involved** — this verb does not exchange an OAuth2 refresh token, and a broker is
-not required to hold one; it moves the broker's own `expires_at` and nothing else.
-Earlier revisions of this document said otherwise, which was wrong about every
-implementation including this one.
+Extends the lifetime of an authorized session. **Whether that involves a provider
+round trip is the broker's policy**, and the reply contract is the same either way.
+This broker makes none: it does not exchange an OAuth2 refresh token, does not hold
+one, and moves its own `expires_at` and nothing else. `oidc-pam` exchanges one when
+the session is close to expiry. A broker is not required to hold a refresh token.
+
+Revisions of this document before
+[#149](https://github.com/scttfrdmn/oauth2-pam/issues/149) said no round trip was
+involved, as a statement about the protocol. It was a statement about this broker,
+and a second implementation that does exchange is the case it got wrong. Exchanging
+is how a broker that wants sessions longer than an access token's life meets the
+rule below that a session must not outlive its credential.
+
+A broker that exchanges is held to three conditions:
+
+1. **The age ceiling stays absolute.** An exchange is an extension like any other,
+   and cannot carry a session past the ceiling below, however fresh the token it
+   produced.
+2. **An exchange can only extend a session or end it.** It never changes
+   `user_id` or anything else the authorization was decided on. A broker that
+   re-reads the identity with the new token and finds it no longer passes its
+   policy ends the session; it does not re-map it.
+3. **Its failures use the codes already here**, split by whether the session is
+   over:
+   - The session's provider is no longer configured: `status: "error"`,
+     `NO_PROVIDER`.
+   - There is no refresh token to exchange, or the provider refused the grant
+     definitively (`invalid_grant` — revoked, or past its own life):
+     `status: "expired"`, `SESSION_EXPIRED`, and the session is removed. The grant
+     is dead, so the session is too, and a client starts a new `authenticate`.
+   - The provider could not be reached or failed transiently, or the new token
+     could not be stored: `status: "error"`, `SESSION_REFRESH_FAILED`, and **the
+     session is left exactly as it was**, to run out its own remaining life. A
+     short provider outage must not end every live session that happened to
+     refresh during it.
 
 A refresh is an extension of something still live, never a second chance at an
 authorization, so four things are refused rather than extended:
@@ -392,9 +469,10 @@ authorization, so four things are refused rather than extended:
   `SESSION_EXPIRED`. The session is what authorizes use of a credential, so a
   session outliving its credential is a shell and must not be reported as
   authorized. One consequence is worth stating because it is easy to meet by
-  accident: a broker that never extends the stored token's own lifetime will
-  refuse a second refresh once that lifetime has passed, so refresh is not
-  indefinitely repeatable even below the age ceiling.
+  accident: a broker that never extends the stored token's own lifetime — this
+  one, which does not exchange — will refuse a second refresh once that lifetime
+  has passed, so refresh is not indefinitely repeatable even below the age
+  ceiling.
 
 A client cannot tell those last three apart, deliberately: all of them mean this
 session is over, start a new `authenticate`. `error_message` says which, for the
@@ -450,7 +528,7 @@ optional and the URL and code in `instructions` as what the user acts on.
 |---|---|---|---|
 | `pending` | A device flow is started and nobody has approved it yet | no | **no** |
 | `authorized` | Approved, identity mapped, and the mapping matches the requested account | yes | **yes**, with `success: true` |
-| `denied` | Refused: the user denied it at the provider, the identity mapped to a different account, or the mapping was refused | yes | no |
+| `denied` | Refused: the user denied it at the provider, the identity mapped to a different account, the mapping was refused, or a policy the operator configured refused the identity. `error_code` says which | yes | no |
 | `expired` | The flow or the session ran out of time | yes | no |
 | `error` | Something failed, or the broker is full. Read `error_code` | yes, unless the code says otherwise | no |
 | `revoked` | Reply to `revoke_session` only | yes | n/a |
@@ -458,8 +536,8 @@ optional and the URL and code in `instructions` as what the user acts on.
 **A capacity refusal is `error`, never `denied`.** Running out of capacity —
 `SESSION_LIMIT_REACHED` or `AUTH_LIMIT_REACHED` — is a statement about the
 broker's load, not a judgement about the identity presenting itself: nobody was
-refused, the broker declined to try. `denied` is reserved for the three things in
-its row above, all of which are decisions about *this* user, and a client is
+refused, the broker declined to try. `denied` is reserved for the things in its
+row above, all of which are decisions about *this* user, and a client is
 entitled to treat it as one. This broker sent `denied` with
 `SESSION_LIMIT_REACHED` until v0.4.0, so the same condition — this host is full —
 arrived as a decision about the user down one path and as an operational failure
@@ -502,10 +580,11 @@ The one code whose retryability is part of the contract:
 - **`UNSUPPORTED_PROTOCOL` is terminal.** Retrying the same version gets the same
   answer.
 
-**Capacity conditions — `AUTH_LIMIT_REACHED` (the host's concurrent device flows)
-and `SESSION_LIMIT_REACHED` (this user's active sessions) — both arrive as
-`status: "error"`, and neither is retried.** The status is the same for both
-because the condition is the same: the broker is at a limit and declined to try,
+**Capacity conditions — `AUTH_LIMIT_REACHED` (the host's concurrent device flows),
+`SESSION_LIMIT_REACHED` (this user's active sessions) and `SERVER_BUSY` (the
+broker's own concurrent work) — all arrive as `status: "error"`, and none is
+retried.** The status is the same for all of them because the condition is the
+same: the broker is at a limit and declined to try,
 which is a fact about the host's load and not a decision about the identity that
 asked (see Status values above, and
 [#84](https://github.com/scttfrdmn/oauth2-pam/issues/84)). They keep separate
@@ -515,6 +594,19 @@ on them differently. `AUTH_LIMIT_REACHED` in particular is held by *other* login
 for as long as their device flows live, so retrying inside this login only spends
 the user's remaining time to fail again.
 
+`SERVER_BUSY` is the one that clears in seconds rather than minutes: it is a
+broker at its cap on connections it will hold or handlers it will run at once,
+which is released as soon as the work in front of it finishes, where
+`AUTH_LIMIT_REACHED` is held for as long as other people's device flows live. It
+is still not retried within the login — the client cannot tell how long "seconds"
+is, and a retry loop inside `LoginGraceTime` is a worse failure than one clear
+refusal — but it keeps its own code, because an operator sizing those two limits
+needs to know which one was hit. A broker may send it before it has read the
+request, under the same terms as `PEER_REFUSED` (see Transport). This broker never
+sends it: it holds excess connections in the listen backlog until a handler is
+free rather than refusing them, so a busy broker is a slower login rather than a
+failed one. Either is conformant.
+
 The remaining codes are diagnostic. A client that does not recognise a code must
 treat the reply as a failure, which for all of these is the right answer:
 
@@ -522,19 +614,25 @@ treat the reply as a failure, which for all of these is the right answer:
 |---|---|---|
 | `INVALID_REQUEST` | broker, pre-dispatch | the request did not decode, or a field was out of bounds |
 | `INVALID_REQUEST_TYPE` | broker | unknown `type` |
-| `NO_PROVIDER` | broker | `provider` names something not configured |
+| `PEER_REFUSED` | broker, before the request is read | the broker refused this peer on its credentials, or could not obtain them. Optional: a broker may close without a reply instead. `status: "error"`, terminal. See Transport |
+| `NO_PROVIDER` | broker | `provider` names something not configured — or, on `refresh_session` at a broker that exchanges, the session's provider no longer is |
 | `DEVICE_FLOW_FAILED` | broker | the provider refused to start a device flow |
 | `SESSION_NOT_FOUND` | broker | no such `session_id`, or it aged out past the grace period |
 | `SESSION_EXPIRED` | broker | the session or device code ran out of time |
 | `SESSION_NOT_ACTIVE` | broker | a session verb was used on a session that is not authorized |
 | `SESSION_LIMIT_REACHED` | broker | this user already has as many active sessions as the broker allows. `status: "error"` — capacity, not a denial |
 | `AUTH_LIMIT_REACHED` | broker | the host already has as many device flows in progress as the broker allows. `status: "error"` for the same reason |
-| `AUTHENTICATION_FAILED`, `SESSION_CHECK_FAILED`, `SESSION_REFRESH_FAILED`, `SESSION_REVOCATION_FAILED` | broker | the verb's handler returned an internal error; details are in the broker's log, deliberately not on the wire |
+| `SERVER_BUSY` | broker, possibly before the request is read | the broker is at its cap on concurrent connections or handlers. `status: "error"` — capacity, not retried within the login; see above |
+| `AUTHENTICATION_FAILED`, `SESSION_CHECK_FAILED`, `SESSION_REFRESH_FAILED`, `SESSION_REVOCATION_FAILED` | broker | the verb's handler returned an internal error; details are in the broker's log, deliberately not on the wire. `SESSION_REFRESH_FAILED` is also a refresh-token exchange that failed transiently, which leaves the session as it was — see `refresh_session` |
 | `RESPONSE_TOO_LARGE` | broker | the reply for this request did not fit the reply cap and was replaced by this one. Terminal |
 | `SOURCE_AUTH_LIMIT_REACHED` | broker | this source (a (user, address) pair) already has as many device flows in progress as the broker allows for one client. `status: "error"` — capacity, like `AUTH_LIMIT_REACHED`, but scoped to the caller rather than the host |
-| `POLICY_DENIED` | broker | an authorization policy refused this identity — a group, address, time or risk rule the operator configured. `status: "denied"`, terminal |
+| `ACCESS_DENIED` | broker | the user declined the request at the provider. `status: "denied"`, terminal |
+| `IDENTITY_MISMATCH` | broker | the identity maps to a local account other than the one being logged into. `status: "denied"`, terminal |
+| `MAPPING_REFUSED` | broker | no mapping for the identity, or the mapping was refused — an account this path may not reach (a system or privileged account), a username claim the provider did not send, a mapper tier that said no. `status: "denied"`, terminal |
+| `POLICY_DENIED` | broker | an authorization policy refused this identity — a group, org, team, allowlist, address, time or risk rule the operator configured. `status: "denied"`, terminal |
 | `DEVICE_NOT_TRUSTED` | broker | a policy required a hardware-backed authentication method and the identity's token did not carry one (RFC 8176 `amr` has neither `hwk` nor `fido`). `status: "denied"`, terminal |
 | `NO_LOCAL_ACCOUNT` | broker | the requested local account does not exist on the host. `status: "denied"`, terminal |
+| `AUTHENTICATION_DENIED` | broker | a denial with no more specific code: the generic one, for a broker that does not say why. `status: "denied"`, terminal. A broker that knows the reason sends that reason's code instead |
 | `FORBIDDEN` | broker | a session verb was used on a session belonging to another caller. `status: "error"` — a decision about the caller, not the identity |
 
 `RESPONSE_TOO_LARGE` is registered here because `oidc-pam` sends it (`oidc-pam#162`:
@@ -554,7 +652,8 @@ fix for [#56](https://github.com/scttfrdmn/oauth2-pam/issues/56) — every reply
 serialized and measured before it is written — which is a property of this
 implementation and not yet a promise of version 1.
 
-The last seven codes above are registered because `oidc-pam` produces them, and by
+`SOURCE_AUTH_LIMIT_REACHED`, `POLICY_DENIED`, `DEVICE_NOT_TRUSTED`,
+`NO_LOCAL_ACCOUNT` and `FORBIDDEN` were registered because `oidc-pam` produces them, and by
 rule 3 a code a second implementation reads is contract rather than dialect. Each
 is additive and permitted by the compatibility table — a new `error_code` whose
 retryability is discoverable — so nothing already deployed breaks, and `oidc-pam`
@@ -563,10 +662,10 @@ adopts whatever spelling is settled here rather than the other way around
 [#117](https://github.com/scttfrdmn/oauth2-pam/issues/117)). Four points the
 registration turns on:
 
-- **`POLICY_DENIED` matters because the three denial reasons in the Status table
-  are all things the *user* can see and act on** — they denied it at the provider,
-  the identity mapped to another account, or the mapping was refused — and a policy
-  denial is not. The user did everything right and an administrator's configuration
+- **`POLICY_DENIED` matters because the other denial reasons in the Status table
+  are all things the *user* can see and act on** — they denied it at the provider
+  (`ACCESS_DENIED`), the identity mapped to another account (`IDENTITY_MISMATCH`),
+  or the mapping was refused (`MAPPING_REFUSED`) — and a policy denial is not. The user did everything right and an administrator's configuration
   refused them; a client that can tell the two apart can say so instead of implying
   the user made a mistake. It is not `AUTHENTICATION_FAILED`, which the table
   reserves for an internal handler error whose detail is deliberately off the wire.
@@ -595,6 +694,36 @@ registration turns on:
   not currently emit it (its session verbs are reached only for the caller's own
   sessions); it is registered so that the spelling exists for the implementation
   that does.
+
+`ACCESS_DENIED`, `IDENTITY_MISMATCH`, `MAPPING_REFUSED`, `AUTHENTICATION_DENIED`,
+`SERVER_BUSY` and `PEER_REFUSED` were registered when `oidc-pam` adopted version 1
+and a check of every code it can send turned up codes this document did not have —
+and one this broker sent that it did not have either
+([#149](https://github.com/scttfrdmn/oauth2-pam/issues/149)). Each is additive
+under the same compatibility rule. What was decided, and why:
+
+- **Denials get one code per reason, at the grain a client could explain.**
+  `ACCESS_DENIED`, `IDENTITY_MISMATCH` and `MAPPING_REFUSED` are the Status table's
+  three user-facing reasons, and `POLICY_DENIED` is the fourth. They are coarse
+  on purpose. `oidc-pam` had six denial codes, and the finer ones fold in:
+  `PRIVILEGED_ACCOUNT_DENIED` and `USERNAME_CLAIM_MISSING` are ways a mapping is
+  refused, and `GROUP_DENIED` and `GROUP_NOT_ALLOWED` are operator policy. A client
+  acts identically on all of them, so the distinction belongs in `error_message`
+  and the broker's log, where an operator reads it, rather than in a registry every
+  implementation has to track.
+- **`AUTHENTICATION_DENIED` is registered rather than retired.** This broker sent
+  it on every denial from v0.2.0 until #149, unregistered, which no test here
+  noticed — a test now checks that every code literal in the broker, the IPC
+  server and the C module is in this registry. It stays as the generic denial so
+  that a broker that does not record a reason still sends a denial code, not an
+  empty one and not `AUTHENTICATION_FAILED`, which means an internal error.
+- **`SERVER_BUSY` is its own capacity code rather than `AUTH_LIMIT_REACHED`,** for
+  the reason given above: the two limits are released on different timescales and
+  sized separately, and folding them would make the log name the wrong one.
+- **A refused peer gets at most one code.** `oidc-pam`'s `PERMISSION_DENIED`,
+  `PEER_AUTH_FAILED` and `PEER_AUTH_DENIED` collapse into `PEER_REFUSED`. Which
+  check refused the peer is the broker's business and its log's, and a single code
+  says no more to a prober than it needs to.
 
 ## What this contract deliberately does not do
 
