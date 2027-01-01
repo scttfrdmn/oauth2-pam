@@ -74,7 +74,7 @@ Either a published release archive — which carries a checksum, an installer, a
 **From a release archive:**
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.4.1
 ARCH=amd64        # or arm64
 BASE=https://github.com/scttfrdmn/oauth2-pam/releases/download/$VERSION
 curl -fLO "$BASE/oauth2-pam-$VERSION-linux-$ARCH.tar.gz"

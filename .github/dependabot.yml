@@ -25,6 +25,13 @@ updates:
     commit-message:
       prefix: "ci"
       include: "scope"
+    # init, analyze and upload-sarif are one action at one version. Bumped as
+    # three PRs, each runs CodeQL with mismatched halves and fails until the
+    # other two merge (#154).
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   # The harness images. golang: and debian: base tags move, and the client image
   # is where the PAM module is actually loaded, so a stale base there is a stale
