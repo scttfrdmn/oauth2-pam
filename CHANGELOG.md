@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A denied login now says why in its `error_code`.** Every denial used to go out
+  as `AUTHENTICATION_DENIED`, a code the wire spec never registered. Now each reason
+  has its own registered code:
+  - `ACCESS_DENIED`: the user declined at GitHub.
+  - `IDENTITY_MISMATCH`: the identity maps to a different account than the login.
+  - `MAPPING_REFUSED`: no mapping, or the mapping was refused.
+  - `POLICY_DENIED`: refused by `require_org`, `require_team` or `allow_users`.
+
+  The status is still `denied` and the module still returns `PAM_AUTH_ERR`, so
+  logins behave the same; the codes are for whoever reads the log.
+  `AUTHENTICATION_DENIED` stays registered as the generic denial code.
+  ([#149](https://github.com/scttfrdmn/oauth2-pam/issues/149))
+
+### Documentation
+
+- **Wire spec: rulings on oidc-pam's protocol-v1 adoption.** No protocol version
+  bump.
+  - Registers the four denial codes above, plus `AUTHENTICATION_DENIED`.
+  - Registers `SERVER_BUSY` as a third capacity code.
+  - Registers an optional `PEER_REFUSED` for a peer refused before its request is
+    read; closing with no reply is equally conformant.
+  - Lets a broker exchange a refresh token on `refresh_session`, as long as the age
+    ceiling stays absolute and failures use existing codes. A transient failure
+    leaves the session as it was.
+  - Allows a broker's own admin verbs on the socket, provided access to them is no
+    wider than access to the session verbs, and reserves the names `status`,
+    `sessions_list` and `keys_list`.
+
+  A new test requires every error-code literal in the broker, the IPC server and
+  the C module to be in the spec's registry. That check is what would have caught
+  `AUTHENTICATION_DENIED`.
+  ([#149](https://github.com/scttfrdmn/oauth2-pam/issues/149))
+
 ## [0.4.1] - 2026-09-12
 
 A tenth review round, on the clock lens — which clock each deadline is measured on

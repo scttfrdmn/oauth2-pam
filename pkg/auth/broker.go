@@ -62,6 +62,30 @@ const (
 	StatusError = "error"
 )
 
+// The wire codes a denied session carries, one per reason a login can be
+// refused. Registered in docs/wire-protocol.md (#149). A client acts on every one
+// of them the same way, by refusing the login, so they exist for whoever reads
+// the log: before #149 all four went out as AUTHENTICATION_DENIED, and an
+// operator could not tell "the user pressed Cancel" from "this host's org
+// requirement refused them" without opening the broker's log.
+const (
+	// CodeAccessDenied: the user declined the request at the provider.
+	CodeAccessDenied = "ACCESS_DENIED"
+	// CodeIdentityMismatch: the identity maps to a local account other than the
+	// one being logged into.
+	CodeIdentityMismatch = "IDENTITY_MISMATCH"
+	// CodeMappingRefused: no tier mapped the identity, or the account it mapped
+	// to is one this path may not reach (a system account, below min_uid).
+	CodeMappingRefused = "MAPPING_REFUSED"
+	// CodePolicyDenied: an operator-configured requirement refused the identity —
+	// here, the provider's org, team, or allowlist checks.
+	CodePolicyDenied = "POLICY_DENIED"
+	// CodeAuthenticationDenied is the generic denial: what a denied session
+	// carries if nothing recorded a reason. No path here sends it any more; it
+	// remains the fallback so a denial is never sent without a denial code.
+	CodeAuthenticationDenied = "AUTHENTICATION_DENIED"
+)
+
 // terminalGrace is how long a failed session is retained so that a polling
 // client learns the real outcome instead of "session not found", which is
 // indistinguishable from a bad or forged session ID.
@@ -120,7 +144,11 @@ type Session struct {
 	// Status is one of the Status* constants. IsActive is retained as the
 	// single boolean gate on access and is true only when Status is
 	// StatusAuthorized.
-	Status       string
+	Status string
+	// ErrorCode is the wire error_code a terminal session reports, set by
+	// failSession or denySession together with Status. Empty while the session is
+	// pending or authorized.
+	ErrorCode    string
 	ErrorMessage string
 	IsActive     bool
 	Metadata     map[string]string
@@ -486,7 +514,7 @@ func (b *Broker) CheckSession(sessionID string) (*AuthResponse, error) {
 			Success:      false,
 			Status:       session.Status,
 			SessionID:    sessionID,
-			ErrorCode:    terminalErrorCode(session.Status),
+			ErrorCode:    sessionErrorCode(session),
 			ErrorMessage: session.ErrorMessage,
 		}, nil
 	}
@@ -559,11 +587,22 @@ func (b *Broker) CheckSession(sessionID string) (*AuthResponse, error) {
 	return b.successResponse(session), nil
 }
 
-// terminalErrorCode maps a terminal status to the wire error code.
+// sessionErrorCode is the wire error code for a terminal session: the one
+// recorded when it ended, or the default for its status if none was.
+func sessionErrorCode(s *Session) string {
+	if s.ErrorCode != "" {
+		return s.ErrorCode
+	}
+	return terminalErrorCode(s.Status)
+}
+
+// terminalErrorCode maps a terminal status to its default wire error code. A
+// denial normally carries a more specific code set by denySession; this is the
+// fallback, so a denied session is never reported without a denial code.
 func terminalErrorCode(status string) string {
 	switch status {
 	case StatusDenied:
-		return "AUTHENTICATION_DENIED"
+		return CodeAuthenticationDenied
 	case StatusExpired:
 		return "SESSION_EXPIRED"
 	default:
@@ -858,7 +897,7 @@ func (b *Broker) pollDeviceAuthorization(
 						ErrorMessage: "user denied authorization",
 						Timestamp:    time.Now(),
 					})
-					b.failSession(sessionID, StatusDenied, "Authorization denied at provider")
+					b.denySession(sessionID, CodeAccessDenied, "Authorization denied at provider")
 					return
 				default:
 					log.Error().Err(err).Str("session_id", sessionID).Msg("Device poll error")
@@ -906,9 +945,16 @@ func (b *Broker) pollDeviceAuthorization(
 							"requested_user": requestedUser,
 						},
 					})
-					// checkAccess failures (not in the required org/team) arrive
-					// here and are a decision about the user, not an outage.
-					b.failSession(sessionID, identityFailureStatus(err), "Identity could not be established")
+					// checkAccess failures (not in the required org/team, or not in
+					// allow_users) arrive here and are a decision about the user,
+					// made by a rule the operator configured: a policy denial, not
+					// an outage.
+					if isPolicyDenial(err) {
+						b.denySession(sessionID, CodePolicyDenied,
+							"Identity does not meet this host's access requirements")
+					} else {
+						b.failSession(sessionID, StatusError, "Identity could not be established")
+					}
 					return
 				}
 				log.Warn().Err(err).Int("attempt", attempt).
@@ -966,11 +1012,11 @@ func (b *Broker) pollDeviceAuthorization(
 						// No mapping, and a mapping to an account this path may not
 						// reach, are both decisions about the identity; anything
 						// else is an operational failure.
-						status := StatusError
 						if errors.Is(err, mapper.ErrNoMapping) || errors.Is(err, mapper.ErrForbiddenLocalUser) {
-							status = StatusDenied
+							b.denySession(sessionID, CodeMappingRefused, "No local account mapping for this identity")
+						} else {
+							b.failSession(sessionID, StatusError, "No local account mapping for this identity")
 						}
-						b.failSession(sessionID, status, "No local account mapping for this identity")
 						return
 					}
 					log.Warn().Err(err).Int("attempt", attempt).
@@ -1015,7 +1061,7 @@ func (b *Broker) pollDeviceAuthorization(
 							"mapped_user":    mapResult.LocalUser,
 						},
 					})
-					b.failSession(sessionID, StatusDenied,
+					b.denySession(sessionID, CodeIdentityMismatch,
 						"Authenticated identity is not authorized for this account")
 					return
 				}
@@ -1215,14 +1261,11 @@ func (b *Broker) pollFinished(ctx context.Context, sessionID string) bool {
 	return true
 }
 
-// identityFailureStatus classifies a GetIdentity failure. A provider-level
-// access-control refusal (not in the required org or team) is a denial; an
-// unreachable API is an error.
-func identityFailureStatus(err error) string {
-	if errors.Is(err, provider.ErrAccessForbidden) {
-		return StatusDenied
-	}
-	return StatusError
+// isPolicyDenial classifies a GetIdentity failure. A provider-level
+// access-control refusal (not in the required org or team, or not in
+// allow_users) is a policy denial; an unreachable API is an error.
+func isPolicyDenial(err error) bool {
+	return errors.Is(err, provider.ErrAccessForbidden)
 }
 
 // isTransientError returns true for network/IO errors that may resolve on retry,
@@ -1552,6 +1595,19 @@ func (b *Broker) countPendingFlowsLocked() int {
 // Any token already stored for the session is revoked: a failed flow must not
 // leave credentials behind.
 func (b *Broker) failSession(sessionID, status, message string) {
+	b.endSession(sessionID, status, terminalErrorCode(status), message)
+}
+
+// denySession ends a pending session as denied, recording which of the
+// registered denial codes says why. A denial is a decision about the identity,
+// so it gets a reason a log can be filtered on; every other terminal status
+// goes through failSession and takes its status's default code.
+func (b *Broker) denySession(sessionID, code, message string) {
+	b.endSession(sessionID, StatusDenied, code, message)
+}
+
+// endSession is failSession and denySession's shared body.
+func (b *Broker) endSession(sessionID, status, code, message string) {
 	var tokenID string
 
 	// Stop polling first: a flow that has failed has nothing left to wait for,
@@ -1572,6 +1628,7 @@ func (b *Broker) failSession(sessionID, status, message string) {
 	if ok {
 		tokenID = s.TokenID
 		s.Status = status
+		s.ErrorCode = code
 		s.ErrorMessage = message
 		s.IsActive = false
 		s.TokenID = ""
