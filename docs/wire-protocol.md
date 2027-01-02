@@ -493,6 +493,15 @@ expiry there is nothing to address the verb to at all and the answer is
 `SESSION_NOT_FOUND`. An operator revoking a leaked credential after the fact needs
 the provider's own token settings, not this verb.
 
+*Non-normative.* The reference PAM module sends `revoke_session` at logout, from
+`pam_setcred(PAM_DELETE_CRED)` and `pam_close_session`, whichever runs first
+([#161](https://github.com/scttfrdmn/oauth2-pam/issues/161)). It takes `revoked` and
+`SESSION_NOT_FOUND` as the session being over, since either way there is nothing
+left to end, and every other answer as a logout that ended nothing. That is why a
+broker must answer `SESSION_NOT_FOUND`, rather than some other error, for a session
+it no longer has: a client cannot otherwise tell a session that is already gone
+from one that is still live.
+
 ## Replies
 
 One JSON object.

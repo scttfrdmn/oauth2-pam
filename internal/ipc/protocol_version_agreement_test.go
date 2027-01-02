@@ -66,9 +66,17 @@ func TestWireProtocolSpecNamesTheCurrentVersion(t *testing.T) {
 }
 
 // errorCodeLiteral matches the shape every wire error code has: upper case, with
-// at least one underscore. Nothing else in the scanned files is spelled that way,
-// so a new literal of this shape is a new code until shown otherwise.
+// at least one underscore. Almost nothing else in the scanned files is spelled that
+// way, so a new literal of this shape is a new code until shown otherwise, and
+// notErrorCodes is where it is shown otherwise.
 var errorCodeLiteral = regexp.MustCompile(`"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)"`)
+
+// notErrorCodes are the literals of that shape that never go on the wire, each with
+// the reason. Every entry must still be found by the scan, so one cannot outlive the
+// literal it excuses and later hide a code of the same name.
+var notErrorCodes = map[string]string{
+	"OAUTH2_PAM_SESSION_ID": "the PAM environment variable the module carries the session id in (#161)",
+}
 
 // TestEveryErrorCodeOnTheWireIsRegistered is #149's check. AUTHENTICATION_DENIED
 // went out on every denial from v0.2.0 on and was never in the spec's registry,
@@ -91,6 +99,7 @@ func TestEveryErrorCodeOnTheWireIsRegistered(t *testing.T) {
 		filepath.Join(root, "cmd", "pam-module"),
 	}
 	seen := 0
+	exempted := map[string]bool{}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -109,12 +118,23 @@ func TestEveryErrorCodeOnTheWireIsRegistered(t *testing.T) {
 			}
 			for _, m := range errorCodeLiteral.FindAllSubmatch(src, -1) {
 				seen++
-				if code := string(m[1]); !registered[code] {
+				code := string(m[1])
+				if _, ok := notErrorCodes[code]; ok {
+					exempted[code] = true
+					continue
+				}
+				if !registered[code] {
 					t.Errorf("%s uses error code %s, which docs/wire-protocol.md does not register; "+
 						"add a row to the registry (and say its status and retryability) or stop sending it",
 						path, code)
 				}
 			}
+		}
+	}
+	for literal, why := range notErrorCodes {
+		if !exempted[literal] {
+			t.Errorf("notErrorCodes exempts %s (%s), which no scanned file uses any more; "+
+				"remove the entry", literal, why)
 		}
 	}
 	// A scan that finds nothing passes whatever the spec says, so make sure it

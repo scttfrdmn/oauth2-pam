@@ -1329,6 +1329,209 @@ static void test_account_decision(void) {
     unlink(path);
 }
 
+/* ------------------------------------------- logout: session id hand-off (#161) */
+
+static void test_valid_session_id(void) {
+    printf("  valid_session_id: what may travel through the PAM environment\n");
+
+    char long_id[MAX_SESSION_ID_LEN + 1];
+    memset(long_id, 'a', sizeof(long_id) - 1);
+    long_id[sizeof(long_id) - 1] = '\0';   /* 129 characters: one past the cap */
+
+    CHECK(valid_session_id("0123456789abcdef0123456789abcdef"),
+          "a broker-shaped 32-hex id was refused");
+    CHECK(valid_session_id("A-b_c.9"), "printable ASCII without spaces was refused");
+    CHECK(!valid_session_id(NULL), "NULL was accepted");
+    CHECK(!valid_session_id(""), "an empty id was accepted");
+    CHECK(!valid_session_id("abc def"), "an id with a space was accepted");
+    CHECK(!valid_session_id("abc\ndef"), "an id with a newline was accepted");
+    CHECK(!valid_session_id("abc\x7f"), "an id with DEL was accepted");
+    CHECK(!valid_session_id("abc\xc3\xa9"), "an id with non-ASCII bytes was accepted");
+    CHECK(!valid_session_id(long_id), "a 129-character id was accepted");
+    long_id[MAX_SESSION_ID_LEN - 1] = '\0';   /* 128: exactly the cap */
+    CHECK(valid_session_id(long_id), "a 128-character id was refused");
+}
+
+static int null_conv(int n, const struct pam_message **msg, struct pam_response **resp,
+                     void *data) {
+    (void)n; (void)msg; (void)resp; (void)data;
+    return PAM_CONV_ERR;
+}
+
+/* take_exported_session_id is the half of the hand-off that can run outside a
+   service module: pam_getenv and pam_putenv work on an application's handle, where
+   pam_set_data does not. So this is where the deletion is pinned. The container
+   harness checks from the outside that the variable never reaches the shell. */
+static void test_take_exported_session_id(void) {
+    printf("  take_exported_session_id: the variable is read once and then gone\n");
+
+    struct pam_conv conv = { null_conv, NULL };
+    pam_handle_t *pamh = NULL;
+    char id[MAX_SESSION_ID_LEN];
+    char entry[sizeof(SESSION_ENV_NAME) + 256];
+    int rc;
+
+    rc = pam_start("cbridge-test", "alice", &conv, &pamh);
+    CHECK(rc == PAM_SUCCESS && pamh != NULL, "pam_start failed: %d", rc);
+    if (rc != PAM_SUCCESS || pamh == NULL) return;
+
+    /* Nothing exported: nothing taken, nothing to delete. */
+    CHECK(take_exported_session_id(pamh, id, sizeof(id)) == 0,
+          "took a session id from an environment that had none");
+    CHECK(id[0] == '\0', "left %s in the output with nothing exported", id);
+
+    /* The ordinary case. */
+    export_session_id(pamh, "0123456789abcdef0123456789abcdef");
+    CHECK(pam_getenv(pamh, SESSION_ENV_NAME) != NULL,
+          "export_session_id did not put %s in the PAM environment", SESSION_ENV_NAME);
+    CHECK(take_exported_session_id(pamh, id, sizeof(id)) == 1, "a valid exported id was not taken");
+    CHECK(strcmp(id, "0123456789abcdef0123456789abcdef") == 0, "took %s, want the exported id", id);
+    CHECK(pam_getenv(pamh, SESSION_ENV_NAME) == NULL,
+          "%s is still in the PAM environment after it was taken; sshd would put it in "
+          "the user's shell", SESSION_ENV_NAME);
+    CHECK(take_exported_session_id(pamh, id, sizeof(id)) == 0,
+          "the same id was taken twice");
+
+    /* export_session_id refuses what valid_session_id refuses. */
+    export_session_id(pamh, "has a space");
+    CHECK(pam_getenv(pamh, SESSION_ENV_NAME) == NULL,
+          "export_session_id exported an invalid session id");
+
+    /* A malformed value that got there some other way is dropped, and still
+       deleted: the deletion is the point, the value is incidental. */
+    snprintf(entry, sizeof(entry), "%s=%s", SESSION_ENV_NAME, "not valid;rm -rf /");
+    CHECK(pam_putenv(pamh, entry) == PAM_SUCCESS, "setup: pam_putenv failed");
+    CHECK(take_exported_session_id(pamh, id, sizeof(id)) == 0, "a malformed id was taken");
+    CHECK(id[0] == '\0', "a malformed id was copied out: %s", id);
+    CHECK(pam_getenv(pamh, SESSION_ENV_NAME) == NULL,
+          "a malformed %s was left in the PAM environment", SESSION_ENV_NAME);
+
+    /* Longer than any buffer it could be copied into. */
+    size_t prefix = strlen(SESSION_ENV_NAME) + 1;
+    snprintf(entry, sizeof(entry), "%s=", SESSION_ENV_NAME);
+    memset(entry + prefix, 'a', 200);
+    entry[prefix + 200] = '\0';
+    CHECK(pam_putenv(pamh, entry) == PAM_SUCCESS, "setup: pam_putenv failed");
+    CHECK(take_exported_session_id(pamh, id, sizeof(id)) == 0, "a 200-character id was taken");
+    CHECK(pam_getenv(pamh, SESSION_ENV_NAME) == NULL,
+          "an oversized %s was left in the PAM environment", SESSION_ENV_NAME);
+
+    pam_end(pamh, PAM_SUCCESS);
+}
+
+/* revoke_decision is the logout round trip, driven the same way as
+   account_decision: through a one-shot fake broker on the one directory
+   validate_socket_path accepts. */
+static void test_revoke_decision(void) {
+    printf("  revoke_decision: which answers mean the session is over\n");
+
+    struct module_options opts;
+    const char *none[] = { NULL };
+    int rc;
+
+    parse_arguments(0, none, &opts);
+
+    CHECK(revoke_decision(&opts, NULL) == RETIRE_NOTHING,
+          "no session of this module's was not RETIRE_NOTHING");
+    CHECK(revoke_decision(&opts, "") == RETIRE_NOTHING,
+          "an empty session id was not RETIRE_NOTHING");
+
+    /* Nothing listening: the session was not ended, and saying so is the point. */
+    opts.socket_path = "/run/oauth2-pam/cbridge-nothing-here.sock";
+    rc = revoke_decision(&opts, "session-abc");
+    CHECK(rc == RETIRE_FAILED, "an unreachable broker gave %d, want RETIRE_FAILED (%d)",
+          rc, RETIRE_FAILED);
+
+    const char *dir  = "/run/oauth2-pam";
+    const char *path = "/run/oauth2-pam/cbridge-revoke.sock";
+    struct sockaddr_un addr;
+    int listener;
+
+    if (mkdir(dir, 0750) != 0 && errno != EEXIST) {
+        printf("    SKIP: cannot create %s (%s); run as root to cover this\n",
+               dir, strerror(errno));
+        skipped++;
+        return;
+    }
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(listener != -1);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    unlink(path);
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        printf("    SKIP: cannot bind %s (%s); run as root to cover this\n",
+               path, strerror(errno));
+        skipped++;
+        close(listener);
+        return;
+    }
+    assert(listen(listener, 1) == 0);
+    opts.socket_path = path;
+
+    struct {
+        const char *name;
+        const char *reply;
+        int want;
+    } cases[] = {
+        { "a revoked session",
+          "{\"protocol_version\":1,\"success\":true,\"status\":\"revoked\"}", RETIRE_DONE },
+        /* Expired, revoked by an operator, or ended by the other logout hook. */
+        { "a session the broker no longer has",
+          "{\"status\":\"error\",\"error_code\":\"SESSION_NOT_FOUND\"}", RETIRE_DONE },
+        { "a revocation the broker reports failed",
+          "{\"status\":\"error\",\"error_code\":\"SESSION_REVOCATION_FAILED\"}", RETIRE_FAILED },
+        { "a session belonging to another caller",
+          "{\"status\":\"error\",\"error_code\":\"FORBIDDEN\"}", RETIRE_FAILED },
+        { "a throttled request",
+          "{\"status\":\"error\",\"error_code\":\"RATE_LIMITED\"}", RETIRE_FAILED },
+        /* "revoked" needs success: true as well, as "authorized" does. */
+        { "revoked without success",
+          "{\"success\":false,\"status\":\"revoked\"}", RETIRE_FAILED },
+        { "success with some other status",
+          "{\"success\":true,\"status\":\"authorized\",\"user_id\":\"alice\"}", RETIRE_FAILED },
+        { "a reply that is not JSON", "this is not a reply", RETIRE_FAILED },
+        { "a future protocol version",
+          "{\"protocol_version\":2,\"success\":true,\"status\":\"revoked\"}", RETIRE_FAILED },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int pipefd[2];
+        char req[4096];
+        ssize_t n;
+        pid_t pid;
+
+        assert(pipe(pipefd) == 0);
+        pid = fake_broker_reply(listener, cases[i].reply, pipefd[1]);
+        close(pipefd[1]);
+
+        rc = revoke_decision(&opts, "session-abc");
+        CHECK(rc == cases[i].want, "%s gave %d, want %d", cases[i].name, rc, cases[i].want);
+
+        n = read(pipefd[0], req, sizeof(req) - 1);
+        req[n > 0 ? (size_t)n : 0] = '\0';
+        close(pipefd[0]);
+        waitpid(pid, NULL, 0);
+
+        json_object *sent = json_tokener_parse(req);
+        CHECK(sent != NULL, "%s: the request was not JSON: %s", cases[i].name, req);
+        if (sent != NULL) {
+            const char *type = field(sent, "type");
+            const char *sid  = field(sent, "session_id");
+            CHECK(type != NULL && strcmp(type, "revoke_session") == 0,
+                  "%s: request type is %s, want revoke_session", cases[i].name,
+                  type == NULL ? "(absent)" : type);
+            CHECK(sid != NULL && strcmp(sid, "session-abc") == 0,
+                  "%s: request carried session_id %s, want the stored one",
+                  cases[i].name, sid == NULL ? "(absent)" : sid);
+            json_object_put(sent);
+        }
+    }
+
+    close(listener);
+    unlink(path);
+}
+
 /* -------------------------------------------------------- the QR code */
 
 static void test_parse_reads_the_qr_code(void) {
@@ -1622,6 +1825,9 @@ int main(void) {
     test_poll_reply_is_throttle();
     test_account_status_to_pam();
     test_account_decision();
+    test_valid_session_id();
+    test_take_exported_session_id();
+    test_revoke_decision();
     test_parse_reads_the_qr_code();
     test_build_device_prompt();
     test_parse_arguments();

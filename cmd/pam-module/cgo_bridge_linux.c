@@ -433,6 +433,19 @@ static int send_check_session_request(int sock, const char *session_id) {
     return rc;
 }
 
+/* send_revoke_session_request asks the broker to end a session (#161). Same shape
+   as check_session: the session id is the whole request. */
+static int send_revoke_session_request(int sock, const char *session_id) {
+    json_object *req = json_object_new_object();
+    json_object_object_add(req, "protocol_version", json_object_new_int(PROTOCOL_VERSION));
+    json_object_object_add(req, "type",       json_object_new_string("revoke_session"));
+    json_object_object_add(req, "session_id", json_object_new_string(session_id));
+
+    int rc = send_json(sock, req);
+    json_object_put(req);
+    return rc;
+}
+
 static int receive_auth_response(int sock, char *response, size_t response_size) {
     size_t total = 0;
     int filled = 0;
@@ -885,6 +898,10 @@ static int send_check_cb(int sock, void *ctx) {
     return send_check_session_request(sock, (const char *)ctx);
 }
 
+static int send_revoke_cb(int sock, void *ctx) {
+    return send_revoke_session_request(sock, (const char *)ctx);
+}
+
 /* authorized_for verifies that the broker authorized the account this login is
    for. The broker enforces the same rule before activating a session, so this
    is a second, independent check on the value we are about to act on: a reply
@@ -1014,7 +1031,7 @@ static void free_session_data(pam_handle_t *pamh, void *data, int error_status) 
 
    Failure to store is logged and otherwise ignored: it makes the account stage see
    no session and answer PAM_IGNORE, which is the closed direction. */
-static void remember_session_id(pam_handle_t *pamh, const char *session_id) {
+static void store_session_id(pam_handle_t *pamh, const char *session_id) {
     char *copy;
     int rc;
 
@@ -1034,6 +1051,107 @@ static void remember_session_id(pam_handle_t *pamh, const char *session_id) {
         /* PAM took no ownership, so this side still owns it. */
         free(copy);
     }
+}
+
+/* valid_session_id is what this module will carry through the PAM environment:
+   printable ASCII with no space, at most the wire protocol's 128 bytes. The broker
+   sends 32 hex characters. The bound is the module's own because the value goes out
+   as NAME=VALUE in a list sshd copies between processes and, if nothing removed
+   it, into the user's environment, where a newline or a space would be the start
+   of something else. A session id that fails this is not exported, which costs
+   the logout revocation and nothing else: the login itself does not depend on it. */
+static int valid_session_id(const char *s) {
+    size_t n;
+
+    if (s == NULL || s[0] == '\0') return 0;
+    for (n = 0; s[n] != '\0'; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (n >= MAX_SESSION_ID_LEN - 1) return 0;
+        if (c < 0x21 || c > 0x7e) return 0;
+    }
+    return 1;
+}
+
+/* export_session_id puts the session id in the PAM environment as
+   SESSION_ENV_NAME, for the session stage to find when it runs in a different
+   process from the auth stage (see the comment on SESSION_ENV_NAME). pam_putenv
+   keeps its own copy, so the local buffer is cleared. */
+static void export_session_id(pam_handle_t *pamh, const char *session_id) {
+    char entry[sizeof(SESSION_ENV_NAME) + MAX_SESSION_ID_LEN + 1];
+    int rc;
+
+    if (!valid_session_id(session_id)) {
+        log_pam_message(LOG_WARNING,
+                        "Session id is not exportable; logout will not end the session");
+        return;
+    }
+    snprintf(entry, sizeof(entry), "%s=%s", SESSION_ENV_NAME, session_id);
+    rc = pam_putenv(pamh, entry);
+    memset(entry, 0, sizeof(entry));
+    if (rc != PAM_SUCCESS) {
+        log_pam_message(LOG_WARNING, "pam_putenv(%s) failed: %s; logout will not end "
+                        "the session", SESSION_ENV_NAME, pam_strerror(pamh, rc));
+    }
+}
+
+/* remember_session_id records the session this login authenticated, for both
+   later consumers: the account stage, through pam_set_data, and the session
+   stage, through the PAM environment. */
+static void remember_session_id(pam_handle_t *pamh, const char *session_id) {
+    store_session_id(pamh, session_id);
+    export_session_id(pamh, session_id);
+}
+
+/* take_exported_session_id removes SESSION_ENV_NAME from the PAM environment and
+   copies its value into out if the value is a valid session id. It returns 1 when
+   it copied one.
+
+   The variable is deleted whatever its value, because deleting it is the point:
+   sshd builds the user's environment from the PAM environment, and its denylist
+   covers only SSH_AUTH_INFO* and SSH_CONNECTION*. The value is copied first, since
+   the pointer pam_getenv returns is into storage the deletion frees. */
+static int take_exported_session_id(pam_handle_t *pamh, char *out, size_t out_size) {
+    const char *value;
+    int ok = 0;
+
+    if (out_size == 0) return 0;
+    out[0] = '\0';
+
+    value = pam_getenv(pamh, SESSION_ENV_NAME);
+    if (value == NULL) return 0;
+
+    if (valid_session_id(value) && strlen(value) < out_size) {
+        memcpy(out, value, strlen(value) + 1);
+        ok = 1;
+    } else {
+        log_pam_message(LOG_WARNING, "Discarding a malformed %s", SESSION_ENV_NAME);
+    }
+
+    /* A name with no '=' deletes the variable. */
+    if (pam_putenv(pamh, SESSION_ENV_NAME) != PAM_SUCCESS) {
+        log_pam_message(LOG_WARNING, "Could not remove %s from the PAM environment",
+                        SESSION_ENV_NAME);
+    }
+    return ok;
+}
+
+/* claim_session_id moves an exported session id into pam_set_data, where the
+   session-stage hooks read it, and removes it from the PAM environment. Every
+   hook after authentication calls it, so whichever runs first in a process is the
+   one that removes the variable.
+
+   An id already in pam_set_data is left alone. In a process that also ran the auth
+   stage it is the same id. And a NULL entry is the marker retire_session leaves
+   after a confirmed revocation, so the stale copy in the environment must not
+   bring a retired session back. */
+static void claim_session_id(pam_handle_t *pamh) {
+    char id[MAX_SESSION_ID_LEN];
+    const void *data = NULL;
+    int stored = pam_get_data(pamh, SESSION_DATA_KEY, &data) == PAM_SUCCESS;
+
+    if (!take_exported_session_id(pamh, id, sizeof(id))) return;
+    if (!stored) store_session_id(pamh, id);
+    memset(id, 0, sizeof(id));
 }
 
 /* account_status_to_pam maps a check_session reply to an account-management
@@ -1134,6 +1252,84 @@ static int account_decision(const struct module_options *opts, const char *usern
     rc = account_status_to_pam(r, username);
     free(r);
     return rc;
+}
+
+/* The three outcomes of ending a session at logout. */
+enum retire_result {
+    RETIRE_NOTHING,  /* this module did not authenticate this login, or already ended it */
+    RETIRE_DONE,     /* the broker confirmed the session is gone */
+    RETIRE_FAILED,   /* the broker could not be asked, or did not confirm */
+};
+
+/* revoke_decision is the logout round trip with the PAM handle taken out, for the
+   same reason account_decision is: pam_get_data refuses to run outside a service
+   module, so the test suite drives this instead of the entry points.
+
+   Two answers mean the session is over. "revoked" is the broker ending it now.
+   SESSION_NOT_FOUND is the broker having nothing by that id — it expired, an
+   operator revoked it, or the other logout hook already ended it — and there is
+   nothing left to retire. Everything else is a failure, reported as one: a
+   session the broker did not confirm ending is still live, and a hook that says
+   otherwise is making the claim #161 is about. */
+static int revoke_decision(const struct module_options *opts, const char *session_id) {
+    struct broker_response *r = NULL;
+    int result;
+
+    if (session_id == NULL || session_id[0] == '\0') return RETIRE_NOTHING;
+
+    if (broker_roundtrip(opts, TEARDOWN_IO_TIMEOUT, send_revoke_cb,
+                         (void *)session_id, &r) != 0) {
+        log_pam_message(LOG_ERR, "Could not ask the broker to end the session at logout; "
+                        "it may stay live until it expires");
+        return RETIRE_FAILED;
+    }
+
+    if (r->success == 1 && strcmp(r->status, STATUS_REVOKED) == 0) {
+        log_pam_message(LOG_INFO, "Session ended at logout");
+        result = RETIRE_DONE;
+    } else if (strcmp(r->status, STATUS_ERROR) == 0 &&
+               strcmp(r->error_code, ERROR_CODE_SESSION_NOT_FOUND) == 0) {
+        log_pam_message(LOG_INFO, "Session already gone at logout; nothing to end");
+        result = RETIRE_DONE;
+    } else {
+        log_pam_message(LOG_WARNING,
+                        "Broker did not confirm ending the session at logout: status=%s (%s); "
+                        "it may stay live until it expires", r->status, r->error_code);
+        result = RETIRE_FAILED;
+    }
+    free(r);
+    return result;
+}
+
+/* retire_session ends the session this login authenticated, for
+   pam_sm_close_session and pam_sm_setcred(PAM_DELETE_CRED), whichever runs first.
+   sshd calls both at teardown, and either can be the only one that runs: the
+   documented stacks have no session line for this module, so under them the
+   setcred path is the one that fires.
+
+   A confirmed revocation replaces the stored id with NULL, so the second hook
+   finds nothing to do. A failed one is not marked, so the second hook tries
+   again. */
+static int retire_session(pam_handle_t *pamh, const struct module_options *opts) {
+    const void *data = NULL;
+    int result;
+
+    claim_session_id(pamh);
+    if (pam_get_data(pamh, SESSION_DATA_KEY, &data) != PAM_SUCCESS) data = NULL;
+    if (data == NULL || ((const char *)data)[0] == '\0') return RETIRE_NOTHING;
+
+    if (validate_socket_path(opts->socket_path) != 0) {
+        log_pam_message(LOG_ERR, "Invalid socket path: %s", opts->socket_path);
+        return RETIRE_FAILED;
+    }
+
+    result = revoke_decision(opts, (const char *)data);
+    if (result == RETIRE_DONE &&
+        pam_set_data(pamh, SESSION_DATA_KEY, NULL, NULL) != PAM_SUCCESS) {
+        log_pam_message(LOG_WARNING, "Could not mark the session ended; a second logout "
+                        "hook may ask the broker again");
+    }
+    return result;
 }
 
 /* poll_for_authorization polls check_session until the outcome is known or the
@@ -1318,8 +1514,22 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
 PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags,
                                int argc, const char **argv) {
     struct module_options opts;
-    (void)pamh; (void)flags;
     parse_arguments(argc, argv, &opts);
+
+    /* Logout: end the session at the broker (#161). PAM_CRED_ERR when it could not
+       be ended, because it has not been; applications carry on with teardown
+       either way. A login this module did not authenticate has nothing to end. */
+    if (((unsigned int)flags & (unsigned int)PAM_DELETE_CRED) != 0) {
+        return retire_session(pamh, &opts) == RETIRE_FAILED ? PAM_CRED_ERR : PAM_SUCCESS;
+    }
+
+    /* Every other flag, PAM_ESTABLISH_CRED above all, makes no broker call and
+       cannot fail: sshd fatal()s on a setcred failure after a successful PAM
+       authentication, so anything that could fail here is a way to drop a good
+       login. Its one job is to take the session id out of the PAM environment
+       before the application builds the user's environment from it. */
+    claim_session_id(pamh);
+
     /* No credentials to establish: the broker holds the OAuth2 token, and the
        mapper's supplementary groups are advisory — the reply carries them and
        this module never parses them, so no setgroups(2) happens here. The
@@ -1375,20 +1585,26 @@ PAM_EXTERN int pam_sm_acct_mgmt(pam_handle_t *pamh, int flags,
     return account_decision(&opts, username, (const char *)data);
 }
 
+/* pam_sm_open_session claims the session id for an application that opens a
+   session without establishing credentials first. It makes no broker call. */
 PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags,
                                     int argc, const char **argv) {
     struct module_options opts;
-    (void)pamh; (void)flags;
+    (void)flags;
     parse_arguments(argc, argv, &opts);
+    claim_session_id(pamh);
     return PAM_SUCCESS;
 }
 
+/* pam_sm_close_session ends the session at the broker (#161), unless
+   setcred(PAM_DELETE_CRED) already did. PAM_SESSION_ERR when it could not be
+   ended; see pam_sm_setcred. */
 PAM_EXTERN int pam_sm_close_session(pam_handle_t *pamh, int flags,
                                      int argc, const char **argv) {
     struct module_options opts;
-    (void)pamh; (void)flags;
+    (void)flags;
     parse_arguments(argc, argv, &opts);
-    return PAM_SUCCESS;
+    return retire_session(pamh, &opts) == RETIRE_FAILED ? PAM_SESSION_ERR : PAM_SUCCESS;
 }
 
 PAM_EXTERN int pam_sm_chauthtok(pam_handle_t *pamh, int flags,

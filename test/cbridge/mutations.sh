@@ -57,7 +57,7 @@ mutations=0
 # (#109), because nothing connected the prose to the script. The count is asserted at
 # the end of the run: adding a case fails here until the two documents are updated,
 # which is the only mechanism that keeps a number in prose honest.
-DOCUMENTED_MUTATIONS=27
+DOCUMENTED_MUTATIONS=32
 
 # run <name> <fail|pass> [perl-expression]
 #
@@ -323,6 +323,36 @@ run "the QR caption is printed with no art under it" fail \
 # code here" — which is a case the prompt already handles correctly.
 run "oversized QR art is truncated rather than dropped" fail \
     '$n = s/(if \(len >= dst_size\) \{).*?return;/$1 len = dst_size - 1; memcpy(dst, val, len); dst[len] = 0; return;/s'
+
+# Logout (#161). The module handed the broker session to nobody at teardown, so a
+# logged-out login held a session slot and a live token for token_lifetime.
+#
+# The session id left in the PAM environment after it was claimed. sshd builds the
+# user's environment from the PAM environment and denies only SSH_AUTH_INFO* and
+# SSH_CONNECTION*, so this puts a bearer handle for the session in every shell.
+run "the session id is left in the PAM environment" fail \
+    '$n = s/if \(pam_putenv\(pamh, SESSION_ENV_NAME\) != PAM_SUCCESS\)/if (0)/g'
+
+# A session id with a space in it accepted for export. The variable is only ever a
+# broker-issued id, and anything else in it did not come from this module.
+run "a session id with a space is exportable" fail \
+    '$n = s/if \(c < 0x21 \|\| c > 0x7e\) return 0;/if (c < 0x20 || c > 0x7e) return 0;/g'
+
+# Any reply to revoke_session taken as the session ending. FORBIDDEN, a failed
+# provider revocation and a throttle all leave the session live.
+run "any reply to a revocation ends the session" fail \
+    '$n = s/if \(r->success == 1 && strcmp\(r->status, STATUS_REVOKED\) == 0\)/if (1)/g'
+
+# A broker that cannot be reached reported as a clean logout: the hook that fails
+# silently is the defect this whole case exists for.
+run "an unreachable broker is a clean logout" fail \
+    '$n = s/(Could not ask the broker to end the session at logout.*?)return RETIRE_FAILED;/$1return RETIRE_DONE;/s'
+
+# SESSION_NOT_FOUND reported as a failed logout. The session expired, was revoked,
+# or the other teardown hook ended it; reporting that as PAM_CRED_ERR makes every
+# second hook a logged failure, which teaches operators to ignore the real ones.
+run "a session the broker no longer has is a failed logout" fail \
+    '$n = s/strcmp\(r->error_code, ERROR_CODE_SESSION_NOT_FOUND\) == 0\) \{/0) {/g'
 
 echo
 if [ "$mutations" -ne "$DOCUMENTED_MUTATIONS" ]; then

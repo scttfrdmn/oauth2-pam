@@ -31,6 +31,7 @@ cannot make the broker misbehave in specific ways. These can, over a
 | `error_code` parsing | `RATE_LIMITED` arrives as `status: "error"` and was treated as terminal, failing logins that were only being asked to slow down |
 | `validate_socket_path` | `/run/oauth2-pam/` — where systemd's `RuntimeDirectory=` puts the socket — was refused as unsafe |
 | `authorized_for` and `terminal_status_to_pam` | the grant decision had **no coverage of any kind**: `authorized_for() { return 1; }` was green in every suite here, and the harness drives an honest broker that can never answer "authorized" for the wrong user |
+| logout: `take_exported_session_id` and `revoke_decision` | logout never ended the broker session, so a logged-out login held a session slot and a live token for `token_lifetime` (#161); the id that carries the session across sshd's process boundary must be deleted from the PAM environment once read, or it reaches the user's shell, and only `revoked` or `SESSION_NOT_FOUND` mean the session is over |
 
 The SIGPIPE case is the one to watch: if it regresses, the test binary is
 *killed* rather than failing, and `run.sh` exits 141.

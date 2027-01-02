@@ -83,10 +83,11 @@ This is pre-1.0 software with no third-party audit. Concretely, as of v0.4.1:
   `sshd` over a real ssh connection — is covered by the container harness in
   `test/integration/`.
 - **Both suites are mutation-checked in CI, by scripts you can run yourself.**
-  `test/integration/mutations.sh` rebuilds the module twice — once with the v0.1.x
-  bypass reintroduced, once with the account stage failing open — and requires the
-  harness to refuse the login both times; `test/cbridge/mutations.sh` reintroduces
-  each of 27 C bridge defects in turn, one per run, and requires the C unit tests
+  `test/integration/mutations.sh` rebuilds the module four times — with the v0.1.x
+  bypass reintroduced, with the account stage failing open, with a logout that
+  leaves the broker session live, and with the session id left in the user's
+  environment — and requires the harness to notice each; `test/cbridge/mutations.sh` reintroduces
+  each of 32 C bridge defects in turn, one per run, and requires the C unit tests
   to fail. Both run in CI on every push to `main` and every pull request — the
   harness one as its own job (`integration-mutations`), the C bridge one as a step
   in the `linux` job, alongside the suite it mutates — so "these tests would catch

@@ -55,18 +55,24 @@ tree under `$TMPDIR`, rebuilds the module, and requires `never_authorized` and
 caught — the harness refuses the login the v0.1.x module would have granted
 ```
 
+The same script puts back three more defects, each against the case that pins
+it: an account stage that approves a login it did not authenticate
+(`account_stage_ignores_a_login_it_did_not_authenticate`), a logout that leaves
+the broker session live (`logout_revokes_the_session`), and a session id left in
+the PAM environment for sshd to copy into the shell (`authorized_after_prompt`).
+
 It insists on seeing those per-case verdicts, so a stack that failed to build is
-reported as inconclusive rather than counted as the bypass being caught. There is
+reported as inconclusive rather than counted as the defect being caught. There is
 no baseline run: `make test-integration` is the baseline and CI runs it anyway.
 Do not run it while a healthy stack is up — they share the `oauth2-pam-harness-*`
-image tags. `test/cbridge/mutations.sh` does the same job for the six C bridge
-defects.
+image tags. `test/cbridge/mutations.sh` does the same job for the C bridge's unit
+tests.
 
 ## The cases
 
 | Case | Asserts |
 |---|---|
-| `authorized_after_prompt` | approval *while the module is blocked on the prompt* logs alice in; the prompt carried the user code and verification URL |
+| `authorized_after_prompt` | approval *while the module is blocked on the prompt* logs alice in; the prompt carried the user code and verification URL. Every successful login also checks that `OAUTH2_PAM_SESSION_ID` did not reach the shell |
 | `never_authorized` | a started-but-unapproved flow is refused at the deadline — **the regression gate for the 0.1.x authentication bypass** |
 | `denied_by_github` | a denial fails promptly rather than waiting out the deadline |
 | `mapped_user_mismatch` | GitHub says alice, the request is for bob: refused |
@@ -75,6 +81,8 @@ defects.
 | `below_uid_floor_refused` | a mapping to `pgsvc` (UID 400) is refused by `mapper.min_uid` alone; it is on no denylist |
 | `named_provider` | `provider=fakegithub` on the `pam.d` line reaches the broker and is accepted, behaving exactly like omitting it |
 | `unknown_provider_refused` | `provider=nope` is refused immediately, with no prompt and no device flow started, rather than falling back to the default |
+| `logout_revokes_the_session` | logging out ends the broker session and revokes the token at GitHub, exactly once, under the documented stack with no `session` line for the module (#161) |
+| `logout_with_a_session_line_revokes_once` | with a `session` line for the module as well, so sshd calls both teardown hooks, the token is still revoked exactly once |
 | `broker_down` | an unreachable broker fails closed, immediately, and sshd survives |
 
 ## How a login is driven without a human
