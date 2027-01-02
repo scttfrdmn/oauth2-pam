@@ -15,6 +15,9 @@
 #                        ordering: the broker cannot have seen an approval at the
 #                        time it answered `authenticate`.
 #   CONTROL_URL          base URL of the fake GitHub control API
+#   ASKPASS_REPLY        what to answer instead of an empty line. A case driving
+#                        sshd's password method sets it: there the one prompt the
+#                        client sees is for the password.
 set -eu
 
 : "${PROMPT_LOG:=/tmp/prompt.log}"
@@ -30,4 +33,4 @@ if [ "${AUTHORIZE_ON_PROMPT:-0}" = "1" ]; then
 fi
 
 # The reply itself: an empty line, standing in for a bare Enter.
-echo ""
+printf '%s\n' "${ASKPASS_REPLY:-}"

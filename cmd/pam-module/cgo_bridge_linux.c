@@ -1261,9 +1261,11 @@ enum retire_result {
     RETIRE_FAILED,   /* the broker could not be asked, or did not confirm */
 };
 
-/* revoke_decision is the logout round trip with the PAM handle taken out, for the
-   same reason account_decision is: pam_get_data refuses to run outside a service
-   module, so the test suite drives this instead of the entry points.
+/* revoke_decision is the revoke_session round trip with the PAM handle taken out,
+   for the same reason account_decision is: pam_get_data refuses to run outside a
+   service module, so the test suite drives this instead of the entry points. Its
+   callers are logout (retire_session) and a device flow this module has stopped
+   waiting for (abandon_flow).
 
    Two answers mean the session is over. "revoked" is the broker ending it now.
    SESSION_NOT_FOUND is the broker having nothing by that id — it expired, an
@@ -1279,21 +1281,21 @@ static int revoke_decision(const struct module_options *opts, const char *sessio
 
     if (broker_roundtrip(opts, TEARDOWN_IO_TIMEOUT, send_revoke_cb,
                          (void *)session_id, &r) != 0) {
-        log_pam_message(LOG_ERR, "Could not ask the broker to end the session at logout; "
+        log_pam_message(LOG_ERR, "Could not ask the broker to end the session; "
                         "it may stay live until it expires");
         return RETIRE_FAILED;
     }
 
     if (r->success == 1 && strcmp(r->status, STATUS_REVOKED) == 0) {
-        log_pam_message(LOG_INFO, "Session ended at logout");
+        log_pam_message(LOG_INFO, "Session ended");
         result = RETIRE_DONE;
     } else if (strcmp(r->status, STATUS_ERROR) == 0 &&
                strcmp(r->error_code, ERROR_CODE_SESSION_NOT_FOUND) == 0) {
-        log_pam_message(LOG_INFO, "Session already gone at logout; nothing to end");
+        log_pam_message(LOG_INFO, "Session already gone; nothing to end");
         result = RETIRE_DONE;
     } else {
         log_pam_message(LOG_WARNING,
-                        "Broker did not confirm ending the session at logout: status=%s (%s); "
+                        "Broker did not confirm ending the session: status=%s (%s); "
                         "it may stay live until it expires", r->status, r->error_code);
         result = RETIRE_FAILED;
     }
@@ -1330,6 +1332,20 @@ static int retire_session(pam_handle_t *pamh, const struct module_options *opts)
                         "hook may ask the broker again");
     }
     return result;
+}
+
+/* abandon_flow ends a device flow this module has stopped waiting for (#162):
+   the conversation could not show the code, or the module's own deadline passed.
+   Left alone, the broker keeps polling the provider for it until
+   device_flow_timeout, holding a max_concurrent_auths slot and the user's pending
+   slot. A late approval would also turn it into an authorized session with no login
+   behind it. Best effort: the login has already failed, and nothing here changes
+   that. */
+static void abandon_flow(const struct module_options *opts, const char *session_id) {
+    if (revoke_decision(opts, session_id) == RETIRE_FAILED) {
+        log_pam_message(LOG_WARNING, "Could not end the abandoned device flow; the broker "
+                        "keeps it until device_flow_timeout");
+    }
 }
 
 /* poll_for_authorization polls check_session until the outcome is known or the
@@ -1411,6 +1427,7 @@ static int poll_for_authorization(pam_handle_t *pamh, const struct module_option
             log_pam_message(LOG_NOTICE,
                             "Timed out after %ds waiting for %s to authorize",
                             opts->auth_timeout, username);
+            abandon_flow(opts, session_id);
             return PAM_AUTH_ERR;
         }
         sleep_seconds(wait);
@@ -1493,6 +1510,15 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
      * pam_sm_authenticate returns — which would show the user the code only
      * after the login had already failed. A prompt forces the text to the
      * screen and gives the user a natural way to say "I have approved".
+     *
+     * PAM_PROMPT_ECHO_ON, not ECHO_OFF (#162). Under sshd's password method
+     * (PasswordAuthentication yes, the default on most distributions) the
+     * conversation is sshd's own sshpam_passwd_conv, which answers every ECHO_OFF
+     * prompt with the password the client sent and fails anything else. With
+     * ECHO_OFF the prompt was answered at once, nobody saw the code, and the login
+     * waited out the whole timeout. ECHO_ON fails there immediately. The cost is
+     * that a password typed here by mistake is echoed; the reply is discarded and
+     * zeroed either way.
      */
     char prompt[MAX_PROMPT_SIZE];
     build_device_prompt(prompt, sizeof(prompt), r);
@@ -1500,11 +1526,12 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
     r = NULL;
 
     char reply[64];
-    retval = prompt_user(pamh, prompt, reply, sizeof(reply), 0);
+    retval = prompt_user(pamh, prompt, reply, sizeof(reply), 1);
     memset(reply, 0, sizeof(reply));
     if (retval != PAM_SUCCESS) {
         log_pam_message(LOG_ERR, "Conversation failed while showing device instructions: %s",
                         pam_strerror(pamh, retval));
+        abandon_flow(&opts, session_id);
         return PAM_CONV_ERR;
     }
 

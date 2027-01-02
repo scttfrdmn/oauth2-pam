@@ -20,6 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   id before sshd builds the user's environment, and the container harness checks
   on every login that it never reaches the shell.
   ([#161](https://github.com/scttfrdmn/oauth2-pam/issues/161))
+- **sshd's `password` method no longer starts a device flow nobody sees and waits
+  out the timeout.** With `PasswordAuthentication yes`, sshd answered the module's
+  prompt with the user's password, so the code never reached the screen and the
+  login failed only at `timeout`. The prompt is now `PAM_PROMPT_ECHO_ON`, which that
+  method fails at once. The README's sshd section now sets `PasswordAuthentication
+  no`; the password factor still works over keyboard-interactive.
+  ([#162](https://github.com/scttfrdmn/oauth2-pam/issues/162))
+- **A device flow the module gives up on is ended at the broker.** After a failed
+  conversation or the module's own `timeout`, the broker kept polling GitHub for
+  the flow until `device_flow_timeout`, holding a `max_concurrent_auths` slot and
+  the user's pending slot. A late approval would have made it an authorized
+  session nobody logged in with. The module now sends `revoke_session` for it.
+  ([#162](https://github.com/scttfrdmn/oauth2-pam/issues/162))
 - **`revoke_session` for a session the broker does not have now answers
   `SESSION_NOT_FOUND`,** as the wire spec says it should. It used to answer a
   `SESSION_REVOCATION_FAILED`, which a client cannot tell from a revocation that

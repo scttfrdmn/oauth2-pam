@@ -28,6 +28,7 @@ DEFAULT_CASES=(
     account_stage_ignores_a_login_it_did_not_authenticate
     logout_revokes_the_session
     logout_with_a_session_line_revokes_once
+    password_method_refused_promptly
 )
 
 say() { printf '\n==> %s\n' "$*"; }

@@ -42,6 +42,8 @@ type state struct {
 	// polls counts token-endpoint requests, so the driver can tell "the module
 	// polled and was told to wait" from "the module never polled".
 	polls int
+	// flows counts device codes issued: one per device flow the broker started.
+	flows int
 	// revoked records tokens the broker asked GitHub to revoke.
 	revoked []string
 }
@@ -82,6 +84,9 @@ func (s *state) githubMux() http.Handler {
 
 	mux.HandleFunc("/login/device/code", func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s %s", r.Method, r.URL.Path)
+		s.mu.Lock()
+		s.flows++
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"device_code":               deviceCode,
 			"user_code":                 userCode,
@@ -213,7 +218,7 @@ func (s *state) controlMux() http.Handler {
 	mux.HandleFunc("/control/reset", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.outcome, s.login, s.org = outcomePending, defaultLogin, defaultOrg
-		s.polls, s.revoked = 0, nil
+		s.polls, s.flows, s.revoked = 0, 0, nil
 		s.mu.Unlock()
 		log.Printf("control: reset")
 		_, _ = fmt.Fprintln(w, "reset")
@@ -227,6 +232,7 @@ func (s *state) controlMux() http.Handler {
 			"login":   s.login,
 			"org":     s.org,
 			"polls":   s.polls,
+			"flows":   s.flows,
 			"revoked": len(s.revoked),
 		})
 	})
