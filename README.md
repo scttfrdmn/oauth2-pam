@@ -283,8 +283,11 @@ In `/etc/ssh/sshd_config`:
 
 ```
 KbdInteractiveAuthentication yes
+PasswordAuthentication no
 UsePAM yes
 ```
+
+`PasswordAuthentication no` does not turn off the password factor. `pam_unix` still asks for the password, over keyboard-interactive, as part of the same stack. What it turns off is sshd's separate `password` method, which runs the PAM stack with a conversation of its own that can answer a password prompt and nothing else, so the device code can never reach the user there. Through v0.4.1 that method answered the module's prompt with the user's password, started a device flow nobody could see, and waited out the whole `timeout`. Clients fall back to it after keyboard-interactive, so a user whose device-flow login timed out got a second, invisible one. The module now fails that method at once and ends the flow it had to start ([#162](https://github.com/scttfrdmn/oauth2-pam/issues/162)), but the user is still asked for a password that cannot log them in.
 
 (On OpenSSH before 8.7 the option is the now-deprecated `ChallengeResponseAuthentication yes`.) Then `sudo sshd -t` to check the config parses, and restart sshd.
 
@@ -523,7 +526,8 @@ step in the Linux job, next to the suite it mutates. A green suite proves the co
 does what the tests say; it does not prove the tests would notice if it stopped — so
 each of 32 C bridge defects is reintroduced in turn in a copy of the tree, along with
 the v0.1.x authentication bypass, an account stage that fails open, a logout that
-leaves the broker session live and a session id leaked into the user's shell, and the suite
+leaves the broker session live, a session id leaked into the user's shell, a device
+prompt sshd's password method answers, and an abandoned flow left running, and the suite
 is required to fail each time. A mutation that survives means that regression test is
 decoration.
 

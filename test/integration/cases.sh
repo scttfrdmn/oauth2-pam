@@ -26,10 +26,13 @@ fail() { printf '    FAIL: %s\n' "$*"; FAILED=1; }
 control() { curl -fsS "$CONTROL_URL/control/$1" >/dev/null; }
 polls()   { curl -fsS "$CONTROL_URL/control/state" | jq -r '.polls'; }
 revocations() { curl -fsS "$CONTROL_URL/control/state" | jq -r '.revoked'; }
+flows()   { curl -fsS "$CONTROL_URL/control/state" | jq -r '.flows'; }
 
 # attempt_login runs one ssh login as $1 and records its exit status and
 # duration. AUTHORIZE_ON_PROMPT is passed through to askpass.sh, which is what
 # makes approval happen *after* the prompt rather than before the flow starts.
+# SSH_PORT, SSH_METHOD and ASKPASS_REPLY are for the cases that log in some
+# other way than keyboard-interactive on port 22.
 #
 # The remote command is single-quoted on purpose (shellcheck says SC2016 about
 # it): it has to reach sshd unexpanded, because it reports the identity, the
@@ -47,10 +50,11 @@ attempt_login() {
         PROMPT_LOG="$PROMPT_LOG" \
         CONTROL_URL="$CONTROL_URL" \
         AUTHORIZE_ON_PROMPT="${AUTHORIZE_ON_PROMPT:-0}" \
-        ssh -n \
+        ASKPASS_REPLY="${ASKPASS_REPLY:-}" \
+        ssh -n -p "${SSH_PORT:-22}" \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
-            -o PreferredAuthentications=keyboard-interactive \
+            -o PreferredAuthentications="${SSH_METHOD:-keyboard-interactive}" \
             -o PubkeyAuthentication=no \
             -o NumberOfPasswordPrompts=1 \
             -o ConnectTimeout=10 \
@@ -169,6 +173,44 @@ expect_revocations() {
     fi
 }
 
+# expect_flow_ended asserts the broker has stopped polling GitHub for the flow a
+# failed login left behind. The broker polls every second while a flow is pending,
+# and a flow nobody is waiting for holds a max_concurrent_auths slot and the
+# user's pending slot until device_flow_timeout (#162). The first second lets a
+# poll already in flight land.
+expect_flow_ended() {
+    local before after
+    sleep 1
+    before=$(polls)
+    sleep 3
+    after=$(polls)
+    if [ "${after:-0}" -ne "${before:-0}" ]; then
+        fail "the broker is still polling GitHub for a flow nobody is waiting for (${before} then ${after} polls)"
+    fi
+}
+
+# A second sshd with PasswordAuthentication on, the distribution default the
+# harness's own sshd turns off. Command-line options take precedence over
+# sshd_config.d, and the PAM stack is the same file.
+PASSWORD_SSHD_PORT=2222
+PASSWORD_SSHD_PID=/tmp/sshd-password.pid
+
+start_password_sshd() {
+    /usr/sbin/sshd -p "$PASSWORD_SSHD_PORT" -o PasswordAuthentication=yes \
+        -o PidFile="$PASSWORD_SSHD_PID" || return 1
+    local _
+    for _ in $(seq 1 20); do
+        [ -s "$PASSWORD_SSHD_PID" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+stop_password_sshd() {
+    [ -s "$PASSWORD_SSHD_PID" ] && kill "$(cat "$PASSWORD_SSHD_PID")" 2>/dev/null
+    rm -f "$PASSWORD_SSHD_PID"
+}
+
 # ---------------------------------------------------------------- cases
 
 # The happy path. Approval happens while the module is blocked on the prompt, so
@@ -202,6 +244,11 @@ case_never_authorized() {
     if [ "${n:-0}" -lt 2 ]; then
         fail "expected repeated polling while pending, saw ${n}"
     fi
+
+    # The module gave up at its own deadline; the flow must not outlive it. Left
+    # running, an approval after the login failed would make it an authorized
+    # session nobody logged in with.
+    expect_flow_ended
 }
 
 # The user pressed "deny" at GitHub. This must fail without waiting out the
@@ -388,6 +435,34 @@ case_logout_with_a_session_line_revokes_once() {
 
     expect_login_ok alice
     expect_revocations 1
+}
+
+# sshd's password method (#162). With PasswordAuthentication on, the default on
+# most distributions, sshd runs the whole auth stack under a conversation function
+# of its own that answers every echo-off prompt with the password the client sent.
+# The module's prompt is never shown to anybody: the client only ever sees the
+# password prompt. Nobody can approve the flow behind it, so what matters is how
+# the module fails: promptly, and without leaving the flow running at the broker
+# to hold its slots until device_flow_timeout.
+case_password_method_refused_promptly() {
+    control reset
+    if ! start_password_sshd; then
+        fail "could not start a second sshd with PasswordAuthentication on"
+        return
+    fi
+    SSH_PORT=$PASSWORD_SSHD_PORT SSH_METHOD=password ASKPASS_REPLY=hunter2 \
+        AUTHORIZE_ON_PROMPT=0 attempt_login alice
+    stop_password_sshd
+
+    expect_login_refused
+    log "device flows started: $(flows)"
+    if grep -qF "$USER_CODE" "$PROMPT_LOG"; then
+        fail "the device code reached the client, so this is not the password method"
+    fi
+    if [ "$ELAPSED" -ge 10 ]; then
+        fail "took ${ELAPSED}s: the module waited out its timeout on a prompt nobody saw"
+    fi
+    expect_flow_ended
 }
 
 # The broker is stopped by the driver before this runs. The module must fail

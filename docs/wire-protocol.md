@@ -495,7 +495,11 @@ the provider's own token settings, not this verb.
 
 *Non-normative.* The reference PAM module sends `revoke_session` at logout, from
 `pam_setcred(PAM_DELETE_CRED)` and `pam_close_session`, whichever runs first
-([#161](https://github.com/scttfrdmn/oauth2-pam/issues/161)). It takes `revoked` and
+([#161](https://github.com/scttfrdmn/oauth2-pam/issues/161)). It also sends it for a
+pending session it has stopped waiting for, because its conversation failed or its
+own deadline passed
+([#162](https://github.com/scttfrdmn/oauth2-pam/issues/162)); that ends the device
+flow, which otherwise holds its capacity until `device_flow_timeout`. It takes `revoked` and
 `SESSION_NOT_FOUND` as the session being over, since either way there is nothing
 left to end, and every other answer as a logout that ended nothing. That is why a
 broker must answer `SESSION_NOT_FOUND`, rather than some other error, for a session

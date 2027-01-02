@@ -346,7 +346,7 @@ run "any reply to a revocation ends the session" fail \
 # A broker that cannot be reached reported as a clean logout: the hook that fails
 # silently is the defect this whole case exists for.
 run "an unreachable broker is a clean logout" fail \
-    '$n = s/(Could not ask the broker to end the session at logout.*?)return RETIRE_FAILED;/$1return RETIRE_DONE;/s'
+    '$n = s/(Could not ask the broker to end the session;.*?)return RETIRE_FAILED;/$1return RETIRE_DONE;/s'
 
 # SESSION_NOT_FOUND reported as a failed logout. The session expired, was revoked,
 # or the other teardown hook ended it; reporting that as PAM_CRED_ERR makes every

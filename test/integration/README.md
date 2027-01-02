@@ -55,11 +55,13 @@ tree under `$TMPDIR`, rebuilds the module, and requires `never_authorized` and
 caught — the harness refuses the login the v0.1.x module would have granted
 ```
 
-The same script puts back three more defects, each against the case that pins
+The same script puts back five more defects, each against the case that pins
 it: an account stage that approves a login it did not authenticate
 (`account_stage_ignores_a_login_it_did_not_authenticate`), a logout that leaves
-the broker session live (`logout_revokes_the_session`), and a session id left in
-the PAM environment for sshd to copy into the shell (`authorized_after_prompt`).
+the broker session live (`logout_revokes_the_session`), a session id left in the
+PAM environment for sshd to copy into the shell (`authorized_after_prompt`), a
+device prompt sshd's password method can answer, and an abandoned flow left
+running at the broker (both `password_method_refused_promptly`).
 
 It insists on seeing those per-case verdicts, so a stack that failed to build is
 reported as inconclusive rather than counted as the defect being caught. There is
@@ -73,7 +75,7 @@ tests.
 | Case | Asserts |
 |---|---|
 | `authorized_after_prompt` | approval *while the module is blocked on the prompt* logs alice in; the prompt carried the user code and verification URL. Every successful login also checks that `OAUTH2_PAM_SESSION_ID` did not reach the shell |
-| `never_authorized` | a started-but-unapproved flow is refused at the deadline — **the regression gate for the 0.1.x authentication bypass** |
+| `never_authorized` | a started-but-unapproved flow is refused at the deadline — **the regression gate for the 0.1.x authentication bypass** — and the broker stops polling GitHub for it afterwards |
 | `denied_by_github` | a denial fails promptly rather than waiting out the deadline |
 | `mapped_user_mismatch` | GitHub says alice, the request is for bob: refused |
 | `mapped_user_match` | bob logs in when the mapping yields bob, so the case above fails for the right reason |
@@ -83,11 +85,12 @@ tests.
 | `unknown_provider_refused` | `provider=nope` is refused immediately, with no prompt and no device flow started, rather than falling back to the default |
 | `logout_revokes_the_session` | logging out ends the broker session and revokes the token at GitHub, exactly once, under the documented stack with no `session` line for the module (#161) |
 | `logout_with_a_session_line_revokes_once` | with a `session` line for the module as well, so sshd calls both teardown hooks, the token is still revoked exactly once |
+| `password_method_refused_promptly` | a second sshd with `PasswordAuthentication yes` and a client forced onto the `password` method: refused in seconds rather than at the module's timeout, and the broker stops polling GitHub for the flow (#162) |
 | `broker_down` | an unreachable broker fails closed, immediately, and sshd survives |
 
 ## How a login is driven without a human
 
-The module delivers its instructions as a `PAM_PROMPT_ECHO_OFF` prompt and blocks
+The module delivers its instructions as a `PAM_PROMPT_ECHO_ON` prompt and blocks
 on the reply. `SSH_ASKPASS=/opt/tests/askpass.sh` with
 `SSH_ASKPASS_REQUIRE=force` makes the ssh client hand that prompt to a script
 instead of a terminal. `askpass.sh` logs the prompt (so a case can assert what
