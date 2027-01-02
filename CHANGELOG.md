@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Logout now ends the broker session.** It never did: the module's teardown
+  hooks returned `PAM_SUCCESS` without telling the broker. So every logged-out login
+  held a `max_concurrent_sessions` slot, and a live GitHub token, until the session
+  expired. Now `pam_setcred(PAM_DELETE_CRED)` sends `revoke_session`, which also
+  revokes the token at GitHub. So does `pam_close_session`, whichever runs first.
+  The documented stacks need no change, because sshd calls setcred on the existing
+  `auth` line. sshd authenticates and tears down in different processes, so the
+  module carries the session id between them in the PAM environment. It removes the
+  id before sshd builds the user's environment, and the container harness checks
+  on every login that it never reaches the shell.
+  ([#161](https://github.com/scttfrdmn/oauth2-pam/issues/161))
+- **`revoke_session` for a session the broker does not have now answers
+  `SESSION_NOT_FOUND`,** as the wire spec says it should. It used to answer a
+  `SESSION_REVOCATION_FAILED`, which a client cannot tell from a revocation that
+  failed and left the session live.
+
 ### Changed
 
 - **A denied login now says why in its `error_code`.** Every denial used to go out

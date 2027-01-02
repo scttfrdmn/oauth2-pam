@@ -11,10 +11,12 @@
 # assertions are exactly the kind that rot into passing for the wrong reason, so this
 # reintroduces each defect and insists the harness notices.
 #
-# Both mutations live in code no unit test can reach. The first is inside
+# Every mutation lives in code no unit test can reach. The first is inside
 # pam_sm_authenticate; the second is behind pam_get_data, which refuses to run
 # outside a service module — so the C suite can test the decision function but not
-# the storage path feeding it. That gap is why this file exists.
+# the storage path feeding it. The last two are in the logout hooks (#161), whose
+# behaviour depends on which of sshd's processes calls them and in what order,
+# which only a real sshd can show. That gap is why this file exists.
 #
 # Cost: one image rebuild per mutation plus a few cases, a few minutes each. There is
 # no baseline run here — `make test-integration` is the baseline, and CI runs it in a
@@ -133,6 +135,42 @@ mutate_acct_fail_open() {
     [ "$n" = "1" ]
 }
 
+# ------------------------------------------------------------------ mutation 3
+
+# #161 itself: setcred(PAM_DELETE_CRED) returns PAM_SUCCESS without ending the
+# broker session. Under the documented stack, with no session line for the module,
+# that is the only teardown hook sshd calls, so the session and its token outlive
+# the login. The C suite tests revoke_decision; whether sshd's monitor ever reaches
+# it, holding the id the auth child stored, is only visible from outside.
+mutate_logout_noop() {
+    local bridge="$1/cmd/pam-module/cgo_bridge_linux.c"
+    local n
+    n=$(perl -0777 -i -pe '
+        $n = s{return retire_session\(pamh, &opts\) == RETIRE_FAILED \? PAM_CRED_ERR : PAM_SUCCESS;}
+              {return PAM_SUCCESS;};
+        END { print STDERR $n }
+    ' "$bridge" 2>&1 >/dev/null)
+    [ "$n" = "1" ]
+}
+
+# ------------------------------------------------------------------ mutation 4
+
+# setcred(PAM_ESTABLISH_CRED) no longer takes the session id out of the PAM
+# environment. Logout still works — retire_session claims it at teardown — so
+# nothing about the login looks wrong, but sshd builds the user's environment from
+# the PAM environment in between, and the broker session id is in every shell.
+# Which process calls setcred, and whether it is before sshd copies the
+# environment, is sshd's business; this proves the claim lands in time.
+mutate_session_id_leaks() {
+    local bridge="$1/cmd/pam-module/cgo_bridge_linux.c"
+    local n
+    n=$(perl -0777 -i -pe '
+        $n = s{    claim_session_id\(pamh\);\n(\n    /\* No credentials to establish)}{$1};
+        END { print STDERR $n }
+    ' "$bridge" 2>&1 >/dev/null)
+    [ "$n" = "1" ]
+}
+
 # ------------------------------------------------------------------ run
 
 run_mutation "the harness refuses the login the v0.1.x module would have granted" \
@@ -140,6 +178,12 @@ run_mutation "the harness refuses the login the v0.1.x module would have granted
 
 run_mutation "the harness refuses an account the module cannot vouch for" \
     mutate_acct_fail_open account_stage_ignores_a_login_it_did_not_authenticate
+
+run_mutation "the harness notices a logout that leaves the session live" \
+    mutate_logout_noop logout_revokes_the_session
+
+run_mutation "the harness notices the session id in the user's environment" \
+    mutate_session_id_leaks authorized_after_prompt
 
 echo
 echo "===================================================================="

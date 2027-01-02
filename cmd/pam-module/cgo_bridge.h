@@ -151,6 +151,24 @@
 // handle.
 #define SESSION_DATA_KEY PAM_MODULE_NAME "_session_id"
 
+// SESSION_ENV_NAME carries the authenticated session id from the auth stage to
+// the session stage through the PAM environment (#161). pam_set_data does not make
+// that trip under sshd: keyboard-interactive authentication, and the account stage
+// with it, run in a child process, and only the child's PAM *environment* is
+// copied back to the monitor that later runs setcred, open_session and
+// close_session. The variable is claimed into SESSION_DATA_KEY and deleted by the
+// first later hook that runs, because sshd builds the user's environment from the
+// PAM environment, and a session id is the handle every session verb takes.
+#define SESSION_ENV_NAME "OAUTH2_PAM_SESSION_ID"
+
+// TEARDOWN_IO_TIMEOUT bounds the revoke_session round trip at logout. Shorter than
+// POLL_IO_TIMEOUT: nothing is waiting on the answer but the end of a session, and
+// a stalled broker must not hold up a disconnect for long.
+#define TEARDOWN_IO_TIMEOUT 5
+
+#define ERROR_CODE_SESSION_NOT_FOUND "SESSION_NOT_FOUND"
+#define STATUS_REVOKED "revoked"
+
 // Wire status values. These mirror the auth.Status* constants in the broker.
 // "authorized" is the only value that grants access.
 #define STATUS_PENDING    "pending"

@@ -3,6 +3,7 @@ package ipc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -821,6 +822,16 @@ func (s *Server) handleRefreshSession(req *Request) *Response {
 
 func (s *Server) handleRevokeSession(req *Request) *Response {
 	if err := s.broker.RevokeSession(req.SessionID); err != nil {
+		if errors.Is(err, auth.ErrSessionNotFound) {
+			// Nothing by that id: the spec's answer is SESSION_NOT_FOUND, and the
+			// module's logout hook reads it as "nothing left to end" (#161).
+			return &Response{
+				Success:      false,
+				Status:       auth.StatusError,
+				ErrorCode:    "SESSION_NOT_FOUND",
+				ErrorMessage: "Session not found",
+			}
+		}
 		return &Response{
 			Success:      false,
 			Status:       auth.StatusError,

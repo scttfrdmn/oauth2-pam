@@ -758,7 +758,7 @@ func expiredSessionResponse(sessionID, message string) *AuthResponse {
 func (b *Broker) RevokeSession(sessionID string) error {
 	session := b.getSession(sessionID)
 	if session == nil {
-		return fmt.Errorf("session not found: %s", sessionID)
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 
 	if session.TokenID != "" {
@@ -821,6 +821,14 @@ func (b *Broker) RevokeSession(sessionID string) error {
 
 	return nil
 }
+
+// ErrSessionNotFound is RevokeSession's answer for a session id it has no record
+// of: never issued, expired out of the store, or already revoked. The IPC layer
+// turns it into SESSION_NOT_FOUND, which is what the wire spec says revoke_session
+// answers for an unknown session. It used to be a plain error that went out as
+// SESSION_REVOCATION_FAILED, which a client ending a session at logout cannot
+// tell apart from a revocation that did not happen (#161).
+var ErrSessionNotFound = errors.New("session not found")
 
 // --- background polling ---
 

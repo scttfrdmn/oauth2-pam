@@ -448,6 +448,40 @@ func TestRevokeSessionRevokesAtGitHub(t *testing.T) {
 	}
 }
 
+// TestRevokeOfAnUnknownSessionIsNotFound pins the spec's answer for
+// revoke_session on a session the broker has no record of: SESSION_NOT_FOUND,
+// not SESSION_REVOCATION_FAILED. The module's logout hooks depend on the
+// difference (#161). Both close_session and setcred(PAM_DELETE_CRED) may send
+// the request, so the second one to arrive finds nothing left, and "nothing left
+// to end" must not read as "the revocation failed".
+func TestRevokeOfAnUnknownSessionIsNotFound(t *testing.T) {
+	h := newHarness(t)
+
+	start := h.authenticate("alice")
+	h.fake.grant()
+	if resp := h.waitForTerminal(start.SessionID); !resp.Success {
+		t.Fatalf("setup: flow did not authorize: %+v", resp)
+	}
+
+	if first := h.roundtrip(Request{Type: "revoke_session", SessionID: start.SessionID}); !first.Success {
+		t.Fatalf("first revoke_session failed: %q", first.ErrorMessage)
+	}
+
+	for name, id := range map[string]string{
+		"the same session again": start.SessionID,
+		"an id never issued":     "00000000000000000000000000000000",
+	} {
+		resp := h.roundtrip(Request{Type: "revoke_session", SessionID: id})
+		if resp.Success || resp.Status != auth.StatusError || resp.ErrorCode != "SESSION_NOT_FOUND" {
+			t.Errorf("%s: success=%v status=%q error_code=%q; want an error with SESSION_NOT_FOUND",
+				name, resp.Success, resp.Status, resp.ErrorCode)
+		}
+	}
+	if n := len(h.fake.revokedTokens()); n != 1 {
+		t.Errorf("GitHub saw %d revocations, want exactly the first one", n)
+	}
+}
+
 // TestRefreshRejectsPendingSession makes sure refresh cannot be used as a side
 // door to activate a flow the user never completed.
 func TestRefreshRejectsPendingSession(t *testing.T) {

@@ -25,14 +25,16 @@ fail() { printf '    FAIL: %s\n' "$*"; FAILED=1; }
 
 control() { curl -fsS "$CONTROL_URL/control/$1" >/dev/null; }
 polls()   { curl -fsS "$CONTROL_URL/control/state" | jq -r '.polls'; }
+revocations() { curl -fsS "$CONTROL_URL/control/state" | jq -r '.revoked'; }
 
 # attempt_login runs one ssh login as $1 and records its exit status and
 # duration. AUTHORIZE_ON_PROMPT is passed through to askpass.sh, which is what
 # makes approval happen *after* the prompt rather than before the flow starts.
 #
 # The remote command is single-quoted on purpose (shellcheck says SC2016 about
-# it): it has to reach sshd unexpanded, because it reports the identity and the
-# supplementary groups of the session PAM produced, not of this shell.
+# it): it has to reach sshd unexpanded, because it reports the identity, the
+# supplementary groups and the environment of the session PAM produced, not of
+# this shell.
 attempt_login() {
     local user="$1" start end
     : >"$PROMPT_LOG"
@@ -52,7 +54,7 @@ attempt_login() {
             -o PubkeyAuthentication=no \
             -o NumberOfPasswordPrompts=1 \
             -o ConnectTimeout=10 \
-            "${user}@127.0.0.1" 'echo LOGIN_OK:$(id -un) GROUPS:$(id -Gn | tr " " ",")' >"$SSH_LOG" 2>&1
+            "${user}@127.0.0.1" 'echo LOGIN_OK:$(id -un) GROUPS:$(id -Gn | tr " " ",") SID:${OAUTH2_PAM_SESSION_ID:-unset}' >"$SSH_LOG" 2>&1
     LOGIN_RC=$?
     end=$(date +%s)
     ELAPSED=$((end - start))
@@ -68,6 +70,14 @@ expect_login_ok() {
         return
     fi
     grep -q "LOGIN_OK:${want}" "$SSH_LOG" || fail "expected a shell as ${want}"
+
+    # The module carries the broker session id from sshd's auth child to its
+    # monitor in the PAM environment (#161), and sshd builds the user's environment
+    # from the PAM environment. Every successful login checks that it was taken out
+    # again first: in the shell it is a handle on the session, readable by anything
+    # the user runs.
+    grep -q "SID:unset" "$SSH_LOG" ||
+        fail "the broker session id reached the user's environment: $(grep -o 'SID:[^ ]*' "$SSH_LOG")"
 }
 
 expect_login_refused() {
@@ -130,14 +140,33 @@ restore_module_args() {
 # that needs the module absent from auth and present in account. restore_module_args
 # undoes it, since it restores the same backup file.
 write_pam_stack() {
+    local session="${3:-required   pam_permit.so}"
     cp "$PAM_SSHD" "$PAM_SSHD_BACKUP"
     cat > "$PAM_SSHD" <<EOF
 auth     $1
 account  $2
-session  required   pam_permit.so
+session  $session
 password required   pam_deny.so
 EOF
-    log "pam stack: auth=$1 account=$2"
+    log "pam stack: auth=$1 account=$2 session=$session"
+}
+
+# expect_revocations waits for the fake GitHub to have seen $1 token revocations
+# and then checks it sees no more. sshd tears a session down after the client has
+# its exit status, so the revocation can land a moment after ssh returns; the
+# second wait is what tells one revocation from two.
+expect_revocations() {
+    local want="$1" n=0 _
+    for _ in $(seq 1 20); do
+        n=$(revocations)
+        [ "${n:-0}" -ge "$want" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    n=$(revocations)
+    if [ "${n:-0}" -ne "$want" ]; then
+        fail "the fake GitHub saw ${n} token revocations after logout, want ${want}"
+    fi
 }
 
 # ---------------------------------------------------------------- cases
@@ -326,6 +355,39 @@ case_account_stage_ignores_a_login_it_did_not_authenticate() {
     if [ "${n:-0}" -ne 0 ]; then
         fail "the fake GitHub saw ${n} token polls; the auth stage was pam_permit"
     fi
+}
+
+# Logout ends the broker session (#161). It used not to: sshd's teardown called
+# the module's setcred and close_session hooks, both returned PAM_SUCCESS without
+# telling the broker anything, and every logged-out login held a session slot and a
+# live GitHub token until token_lifetime ran out.
+#
+# This is the stack the README documents, with no session line for the module, so
+# setcred(PAM_DELETE_CRED) on the auth line is the hook doing the work. The session
+# id reaches it across sshd's process boundary, from the auth child that stored it
+# to the monitor that tears the session down, which is a path no unit test can
+# reach. The revocation is observed where it matters, at GitHub.
+case_logout_revokes_the_session() {
+    control reset
+    AUTHORIZE_ON_PROMPT=1 attempt_login alice
+    expect_login_ok alice
+    expect_revocations 1
+}
+
+# The same with a session line for the module as well, where sshd calls both
+# teardown hooks. The session ends once: the second hook finds it already ended and
+# asks nobody, or asks and hears SESSION_NOT_FOUND, and GitHub is asked to revoke
+# the token a single time either way.
+case_logout_with_a_session_line_revokes_once() {
+    control reset
+    write_pam_stack "required   oauth2_pam.so socket=/var/run/oauth2-pam/broker.sock poll_interval=1 timeout=20 debug" \
+                    "required   oauth2_pam.so socket=/var/run/oauth2-pam/broker.sock debug" \
+                    "required   oauth2_pam.so socket=/var/run/oauth2-pam/broker.sock debug"
+    AUTHORIZE_ON_PROMPT=1 attempt_login alice
+    restore_module_args
+
+    expect_login_ok alice
+    expect_revocations 1
 }
 
 # The broker is stopped by the driver before this runs. The module must fail
